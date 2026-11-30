@@ -1,0 +1,561 @@
+package store
+
+import (
+	"context"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/huponx/finance/internal/ledger"
+	"github.com/huponx/gocommon/pagination"
+	financev1 "github.com/huponx/protogen/go/finance/v1"
+	"github.com/jackc/pgx/v5"
+	"google.golang.org/protobuf/proto"
+)
+
+func hashReq[T proto.Message](m T, clear func(T)) []byte {
+	c := proto.Clone(m).(T)
+	clear(c)
+	b, _ := proto.MarshalOptions{Deterministic: true}.Marshal(c)
+	return Hash(b)
+}
+
+// ListAccounts lists the accounts the caller can access, with balances computed from the ledger and the totals per
+// currency: assets, and what is owed on the cards.
+func (s *Store) ListAccounts(ctx context.Context, a Actor, req *financev1.ListAccountsRequest) (*financev1.ListAccountsResponse, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+acctCols+`, `+accessCols()+`, `+netCreditSQL("a")+`, `+openingSQL("a")+`, `+savingsAllocatedSQL("a")+`
+		FROM finance_accounts a WHERE a.workspace_id = $1 ORDER BY a.class, a.created_at, a.id`, a.WorkspaceID, a.UserID, a.Manager())
+	if err != nil {
+		return nil, wrapDB(err)
+	}
+	defer rows.Close()
+	out := &financev1.ListAccountsResponse{}
+	assets, liabs := map[string]int64{}, map[string]int64{}
+	for rows.Next() {
+		r, err := scanAcct(rows)
+		if err != nil {
+			return nil, wrapDB(err)
+		}
+		if !r.CanView || (r.effectiveArchived() && req.GetIncludeArchived() == 0) {
+			continue
+		}
+		out.Accounts = append(out.Accounts, r.proto())
+		if !r.effectiveArchived() {
+			if r.Class == "liability" && r.balance() >= 0 {
+				liabs[r.Currency] += r.balance()
+			} else if r.Class == "liability" {
+				// a card paid beyond its debt is money the bank owes the owner: a credit balance, counted as an asset
+				assets[r.Currency] += -r.balance()
+			} else {
+				assets[r.Currency] += r.balance()
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, wrapDB(err)
+	}
+	out.Assets, out.Liabilities = moneyList(assets), moneyList(liabs)
+	return out, nil
+}
+
+// GetAccount returns one account.
+func (s *Store) GetAccount(ctx context.Context, a Actor, req *financev1.GetAccountRequest) (*financev1.GetAccountResponse, error) {
+	var out *financev1.GetAccountResponse
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		r, err := loadAccount(ctx, tx, a, req.GetAccountId(), false)
+		if err != nil {
+			return err
+		}
+		out = &financev1.GetAccountResponse{Account: r.proto()}
+		return nil
+	})
+	return out, err
+}
+
+// CreateAccount creates an account and posts its opening balance (not an income) in the same transaction.
+func (s *Store) CreateAccount(ctx context.Context, a Actor, req *financev1.CreateAccountRequest) (*financev1.CreateAccountResponse, error) {
+	name := strings.TrimSpace(req.GetName())
+	if name == "" || utf8.RuneCountInString(name) > 100 {
+		return nil, invalid("the name must have 1 to 100 characters")
+	}
+	typ := accountTypeName(req.GetType())
+	if typ == "" {
+		return nil, invalid("choose the type of the account")
+	}
+	class := "asset"
+	if typ == "credit_card" {
+		class = "liability"
+	}
+	if req.GetOpeningBalanceMinor() < 0 {
+		return nil, invalid("the opening balance cannot be negative (a card: the amount owed)")
+	}
+	if req.GetCreditLimitMinor() < 0 || (req.GetCreditLimitMinor() > 0 && typ != "credit_card") {
+		return nil, invalid("a credit limit belongs to a credit card")
+	}
+	vis := visibilityName(req.GetVisibility())
+	switch {
+	case !a.Family():
+		vis = "private" // a personal workspace has one member: nothing to choose
+	case vis == "":
+		vis = "private"
+	}
+	if vis == "shared" && !a.Manager() {
+		return nil, apperrorDenied("only an owner or an admin creates a shared account")
+	}
+	hash := hashReq(req, func(r *financev1.CreateAccountRequest) { r.IdempotencyKey = "" })
+	res, replayed, err := s.Idempotent(ctx, a, req.GetIdempotencyKey(), "CreateAccount", hash, func(tx pgx.Tx) (Result, error) {
+		cur := req.GetCurrency()
+		if cur == "" {
+			cur = currencyTx(ctx, tx, a.WorkspaceID)
+		}
+		if !ledger.Known(cur) {
+			return nil, invalid("unknown currency")
+		}
+		for _, g := range req.GetGrants() {
+			if g.GetUserId() == a.UserID {
+				return nil, invalid("you own the account already")
+			}
+			if ok, err := isMember(ctx, tx, a.WorkspaceID, g.GetUserId()); err != nil {
+				return nil, err
+			} else if !ok {
+				return nil, invalid("a member you share the account with is not in the workspace")
+			}
+		}
+		var limit any
+		if typ == "credit_card" {
+			limit = req.GetCreditLimitMinor()
+		}
+		var id string
+		if err := tx.QueryRow(ctx, `INSERT INTO finance_accounts (workspace_id, name, type, class, currency, credit_limit_minor, visibility,
+			owner_user_id, include_in_overview, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $8) RETURNING id::text`,
+			a.WorkspaceID, name, typ, class, cur, limit, vis, a.UserID, req.GetIncludeInOverview() && vis != "shared").Scan(&id); err != nil {
+			return nil, err
+		}
+		if vis != "shared" {
+			if err := writeGrants(ctx, tx, id, a.UserID, req.GetGrants()); err != nil {
+				return nil, err
+			}
+		}
+		acc := acct{ID: id, Name: name, Class: class, Currency: cur}
+		if req.GetOpeningBalanceMinor() > 0 {
+			if _, err := post(ctx, tx, a, acc, ledger.EvOpening, req.GetOpeningBalanceMinor(), s.now().UTC(), link{}, ""); err != nil {
+				return nil, err
+			}
+		}
+		if err := useSubject(ctx, tx, a, "account", id); err != nil {
+			return nil, err
+		}
+		return Result{"account": id}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	got, err := s.GetAccount(ctx, a, &financev1.GetAccountRequest{AccountId: res["account"]})
+	if err != nil {
+		return nil, err
+	}
+	return &financev1.CreateAccountResponse{Account: got.Account, Replayed: replayed}, nil
+}
+
+func writeGrants(ctx context.Context, tx pgx.Tx, accountID, grantedBy string, grants []*financev1.AccessGrant) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM finance_account_access WHERE account_id = $1::uuid`, accountID); err != nil {
+		return err
+	}
+	for _, g := range grants {
+		lvl := "view"
+		if g.GetLevel() == financev1.AccessLevel_ACCESS_LEVEL_WRITE {
+			lvl = "write"
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO finance_account_access (account_id, user_id, level, granted_by) VALUES ($1::uuid, $2::uuid, $3, $4::uuid)
+			ON CONFLICT (account_id, user_id) DO UPDATE SET level = EXCLUDED.level`, accountID, g.GetUserId(), lvl, grantedBy); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UpdateAccount changes the name or the credit limit; never the opening balance.
+func (s *Store) UpdateAccount(ctx context.Context, a Actor, req *financev1.UpdateAccountRequest) (*financev1.UpdateAccountResponse, error) {
+	name := strings.TrimSpace(req.GetName())
+	if name == "" || utf8.RuneCountInString(name) > 100 {
+		return nil, invalid("the name must have 1 to 100 characters")
+	}
+	if req.GetCreditLimitMinor() < 0 {
+		return nil, invalid("the credit limit cannot be negative")
+	}
+	var out *financev1.UpdateAccountResponse
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		r, err := loadAccount(ctx, tx, a, req.GetAccountId(), true)
+		if err != nil {
+			return err
+		}
+		if !r.CanManage {
+			return apperrorDenied("you cannot edit this account")
+		}
+		if r.Version != req.GetExpectedVersion() {
+			return stale(r.Version)
+		}
+		var limit any
+		if r.Type == "credit_card" {
+			limit = req.GetCreditLimitMinor()
+		}
+		if _, err := tx.Exec(ctx, `UPDATE finance_accounts SET name = $2, credit_limit_minor = $3, version = version + 1 WHERE id = $1::uuid`, r.ID, name, limit); err != nil {
+			return err
+		}
+		got, err := loadAccount(ctx, tx, a, r.ID, false)
+		if err != nil {
+			return err
+		}
+		out = &financev1.UpdateAccountResponse{Account: got.proto()}
+		return nil
+	})
+	return out, err
+}
+
+// SetAccountAccess sets the visibility, the include-in-overview switch and the grants of an account.
+func (s *Store) SetAccountAccess(ctx context.Context, a Actor, req *financev1.SetAccountAccessRequest) (*financev1.SetAccountAccessResponse, error) {
+	vis := visibilityName(req.GetVisibility())
+	if vis == "" {
+		return nil, invalid("choose shared, private or restricted")
+	}
+	if !a.Family() && vis != "private" {
+		return nil, precondition("personal_workspace", "a personal workspace has no one to share an account with")
+	}
+	var out *financev1.SetAccountAccessResponse
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		r, err := loadAccount(ctx, tx, a, req.GetAccountId(), true)
+		if err != nil {
+			return err
+		}
+		if !r.CanManage {
+			return apperrorDenied("you cannot change who uses this account")
+		}
+		if r.Version != req.GetExpectedVersion() {
+			return stale(r.Version)
+		}
+		// Sharing with everybody is a choice of an admin or the owner of the workspace.
+		if vis == "shared" && r.Visibility != "shared" && !a.Manager() {
+			return apperrorDenied("only an owner or an admin shares an account with everybody")
+		}
+		for _, g := range req.GetGrants() {
+			if g.GetUserId() == r.OwnerID {
+				return invalid("the owner of the account has access already")
+			}
+			if ok, err := isMember(ctx, tx, a.WorkspaceID, g.GetUserId()); err != nil {
+				return err
+			} else if !ok {
+				return invalid("a member you share the account with is not in the workspace")
+			}
+		}
+		grants := req.GetGrants()
+		if vis == "shared" {
+			grants = nil
+		}
+		if err := writeGrants(ctx, tx, r.ID, a.UserID, grants); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE finance_accounts SET visibility = $2, include_in_overview = $3, version = version + 1 WHERE id = $1::uuid`,
+			r.ID, vis, req.GetIncludeInOverview() && vis != "shared"); err != nil {
+			return err
+		}
+		got, err := loadAccount(ctx, tx, a, r.ID, false)
+		if err != nil {
+			return err
+		}
+		out = &financev1.SetAccountAccessResponse{Account: got.proto()}
+		return nil
+	})
+	return out, err
+}
+
+// ListAccountAccess lists who may use an account (for those who manage it).
+func (s *Store) ListAccountAccess(ctx context.Context, a Actor, req *financev1.ListAccountAccessRequest) (*financev1.ListAccountAccessResponse, error) {
+	var out *financev1.ListAccountAccessResponse
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		r, err := loadAccount(ctx, tx, a, req.GetAccountId(), false)
+		if err != nil {
+			return err
+		}
+		if !r.CanManage {
+			return apperrorDenied("you cannot see who uses this account")
+		}
+		out = &financev1.ListAccountAccessResponse{Visibility: visibilityEnum(r.Visibility), IncludeInOverview: r.IncludeOverview}
+		rows, err := tx.Query(ctx, `SELECT g.user_id::text, g.level FROM finance_account_access g
+			JOIN workspace_members m ON m.workspace_id = $2 AND m.user_id = g.user_id WHERE g.account_id = $1::uuid ORDER BY g.user_id`, r.ID, a.WorkspaceID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var uid, lvl string
+			if err := rows.Scan(&uid, &lvl); err != nil {
+				return err
+			}
+			l := financev1.AccessLevel_ACCESS_LEVEL_VIEW
+			if lvl == "write" {
+				l = financev1.AccessLevel_ACCESS_LEVEL_WRITE
+			}
+			out.Grants = append(out.Grants, &financev1.AccessGrant{UserId: uid, Level: l})
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// AdjustAccountBalance posts an adjustment so that the account reads the real balance. The reason is required, a
+// difference of zero is refused, and nothing already posted is edited.
+func (s *Store) AdjustAccountBalance(ctx context.Context, a Actor, req *financev1.AdjustAccountBalanceRequest) (*financev1.AdjustAccountBalanceResponse, error) {
+	reason := strings.TrimSpace(req.GetReason())
+	if reason == "" || utf8.RuneCountInString(reason) > 200 {
+		return nil, invalid("the reason is required (1 to 200 characters)")
+	}
+	date, err := s.parseDate(req.GetOccurredOn())
+	if err != nil {
+		return nil, err
+	}
+	hash := hashReq(req, func(r *financev1.AdjustAccountBalanceRequest) { r.IdempotencyKey = "" })
+	res, replayed, err := s.Idempotent(ctx, a, req.GetIdempotencyKey(), "AdjustAccountBalance", hash, func(tx pgx.Tx) (Result, error) {
+		r, err := loadAccount(ctx, tx, a, req.GetAccountId(), true)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.requireWritable(); err != nil {
+			return nil, err
+		}
+		if r.Class == "liability" && req.GetRealBalanceMinor() < 0 {
+			return nil, invalid("the amount owed cannot be negative")
+		}
+		diff := req.GetRealBalanceMinor() - r.balance()
+		if diff == 0 {
+			return nil, invalid("the balance is already that amount")
+		}
+		ev, amount := ledger.EvAdjustRaise, diff
+		if diff < 0 {
+			ev, amount = ledger.EvAdjustLower, -diff
+		}
+		id, err := post(ctx, tx, a, r, ev, amount, date, link{}, reason)
+		if err != nil {
+			return nil, err
+		}
+		if err := useSubject(ctx, tx, a, "account", r.ID); err != nil {
+			return nil, err
+		}
+		return Result{"account": r.ID, "entry": id}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out *financev1.AdjustAccountBalanceResponse
+	err = s.tx(ctx, func(tx pgx.Tx) error {
+		r, err := loadAccount(ctx, tx, a, res["account"], false)
+		if err != nil {
+			return err
+		}
+		e, err := entryByID(ctx, tx, res["entry"])
+		if err != nil {
+			return err
+		}
+		out = &financev1.AdjustAccountBalanceResponse{Account: r.proto(), Entry: e, Replayed: replayed}
+		return nil
+	})
+	return out, err
+}
+
+// ArchiveAccount archives an account with a zero balance: its history stays, it leaves every picker. Idempotent by state.
+func (s *Store) ArchiveAccount(ctx context.Context, a Actor, req *financev1.ArchiveAccountRequest) (*financev1.ArchiveAccountResponse, error) {
+	var out *financev1.ArchiveAccountResponse
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		r, err := loadAccount(ctx, tx, a, req.GetAccountId(), true)
+		if err != nil {
+			return err
+		}
+		if !r.CanManage {
+			return apperrorDenied("you cannot archive this account")
+		}
+		if r.Archived {
+			out = &financev1.ArchiveAccountResponse{Account: r.proto(), AlreadyApplied: true}
+			return nil
+		}
+		if r.Allocated > 0 {
+			return precondition(ReasonHasAllocation, "savings goals hold money on this account: withdraw the savings first")
+		}
+		if r.balance() != 0 {
+			return precondition(ReasonBalanceNotZero, "transfer the remaining balance first")
+		}
+		var open int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM finance_debts d WHERE d.account_id = $1::uuid AND d.voided_at IS NULL
+			AND d.principal_minor + COALESCE((SELECT sum(delta_minor) FROM finance_debt_adjustments x WHERE x.debt_id = d.id), 0)
+			  - COALESCE((SELECT sum(p.principal_minor) FROM finance_debt_payments p WHERE p.debt_id = d.id AND p.voided_at IS NULL), 0) > 0`, r.ID).Scan(&open); err != nil {
+			return err
+		}
+		if open > 0 {
+			return precondition(ReasonAccountInUse, "the account has open debts")
+		}
+		if _, err := tx.Exec(ctx, `UPDATE finance_accounts SET archived_at = now(), version = version + 1 WHERE id = $1::uuid`, r.ID); err != nil {
+			return err
+		}
+		got, err := loadAccount(ctx, tx, a, r.ID, false)
+		if err != nil {
+			return err
+		}
+		out = &financev1.ArchiveAccountResponse{Account: got.proto()}
+		return nil
+	})
+	return out, err
+}
+
+// RestoreAccount restores an archived account. Idempotent by state.
+func (s *Store) RestoreAccount(ctx context.Context, a Actor, req *financev1.RestoreAccountRequest) (*financev1.RestoreAccountResponse, error) {
+	var out *financev1.RestoreAccountResponse
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		r, err := loadAccount(ctx, tx, a, req.GetAccountId(), true)
+		if err != nil {
+			return err
+		}
+		if !r.CanManage {
+			return apperrorDenied("you cannot restore this account")
+		}
+		if !r.Archived {
+			out = &financev1.RestoreAccountResponse{Account: r.proto(), AlreadyApplied: true}
+			return nil
+		}
+		if _, err := tx.Exec(ctx, `UPDATE finance_accounts SET archived_at = NULL, version = version + 1 WHERE id = $1::uuid`, r.ID); err != nil {
+			return err
+		}
+		got, err := loadAccount(ctx, tx, a, r.ID, false)
+		if err != nil {
+			return err
+		}
+		out = &financev1.RestoreAccountResponse{Account: got.proto()}
+		return nil
+	})
+	return out, err
+}
+
+// DeleteAccount deletes an account that never had an entry, a transaction or a debt; anything else is archived.
+func (s *Store) DeleteAccount(ctx context.Context, a Actor, req *financev1.DeleteAccountRequest) (*financev1.DeleteAccountResponse, error) {
+	err := s.tx(ctx, func(tx pgx.Tx) error {
+		r, err := loadAccount(ctx, tx, a, req.GetAccountId(), true)
+		if err != nil {
+			return err
+		}
+		if !r.CanManage {
+			return apperrorDenied("you cannot delete this account")
+		}
+		var used bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM finance_ledger_entries WHERE account_id = $1::uuid)
+			OR EXISTS (SELECT 1 FROM finance_transactions WHERE account_id = $1::uuid OR from_account_id = $1::uuid OR to_account_id = $1::uuid OR fee_account_id = $1::uuid)
+			OR EXISTS (SELECT 1 FROM finance_debts WHERE account_id = $1::uuid)
+			OR EXISTS (SELECT 1 FROM finance_debt_payments WHERE account_id = $1::uuid)`, r.ID).Scan(&used); err != nil {
+			return err
+		}
+		if used {
+			return precondition(ReasonAccountInUse, "the account has history: archive it instead")
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM finance_accounts WHERE id = $1::uuid`, r.ID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &financev1.DeleteAccountResponse{}, nil
+}
+
+// GetAccountSummary returns the income, expense, net, transfers and adjustments of an account in a month. Transfers are
+// never income or expense; a reversal nets out the entry it reverses.
+func (s *Store) GetAccountSummary(ctx context.Context, a Actor, req *financev1.GetAccountSummaryRequest) (*financev1.GetAccountSummaryResponse, error) {
+	m, err := monthStart(req.GetMonth())
+	if err != nil {
+		return nil, err
+	}
+	var out *financev1.GetAccountSummaryResponse
+	err = s.tx(ctx, func(tx pgx.Tx) error {
+		r, err := loadAccount(ctx, tx, a, req.GetAccountId(), false)
+		if err != nil {
+			return err
+		}
+		var income, expense, refund, tin, tout, adj int64
+		err = tx.QueryRow(ctx, `SELECT
+			COALESCE(sum(CASE WHEN entry_type = 'income' THEN CASE WHEN direction = 'credit' THEN amount_minor ELSE -amount_minor END END), 0),
+			COALESCE(sum(CASE WHEN entry_type = 'expense' THEN CASE WHEN direction = 'debit' THEN amount_minor ELSE -amount_minor END END), 0),
+			COALESCE(sum(CASE WHEN entry_type = 'refund' THEN CASE WHEN direction = 'credit' THEN amount_minor ELSE -amount_minor END END), 0),
+			COALESCE(sum(CASE WHEN entry_type = 'transfer_in' THEN CASE WHEN direction = 'credit' THEN amount_minor ELSE -amount_minor END END), 0),
+			COALESCE(sum(CASE WHEN entry_type = 'transfer_out' THEN CASE WHEN direction = 'debit' THEN amount_minor ELSE -amount_minor END END), 0),
+			COALESCE(sum(CASE WHEN entry_type = 'adjustment' THEN CASE WHEN direction = 'credit' THEN amount_minor ELSE -amount_minor END END), 0)
+			FROM finance_ledger_entries WHERE account_id = $1::uuid AND occurred_on >= $2 AND occurred_on < $3`,
+			r.ID, m, m.AddDate(0, 1, 0)).Scan(&income, &expense, &refund, &tin, &tout, &adj)
+		if err != nil {
+			return err
+		}
+		expense -= refund // a refund is a negative expense, never income
+		out = &financev1.GetAccountSummaryResponse{Account: r.proto(), IncomeMinor: income, ExpenseMinor: expense,
+			NetMinor: income - expense, TransfersInMinor: tin, TransfersOutMinor: tout, AdjustmentsMinor: adj}
+		return nil
+	})
+	return out, err
+}
+
+func entryByID(ctx context.Context, tx pgx.Tx, id string) (*financev1.LedgerEntry, error) {
+	rows, err := tx.Query(ctx, entrySelect+` WHERE e.id = $1::uuid`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list, err := scanEntries(rows)
+	if err != nil || len(list) == 0 {
+		return nil, notFound("entry")
+	}
+	return list[0], nil
+}
+
+const entrySelect = `SELECT e.id::text, e.account_id::text, e.entry_type, e.direction, e.amount_minor, e.currency, e.occurred_on,
+	COALESCE(e.transaction_id::text, ''), COALESCE(e.debt_id::text, ''), COALESCE(e.reverses_entry_id::text, ''), e.reason,
+	EXISTS (SELECT 1 FROM finance_ledger_entries r WHERE r.reverses_entry_id = e.id), e.posted_by::text, e.posted_at
+	FROM finance_ledger_entries e`
+
+// ListAccountEntries lists the ledger history of one account, newest first. Entries that were reversed and the
+// reversals themselves are hidden unless include_voided.
+func (s *Store) ListAccountEntries(ctx context.Context, a Actor, req *financev1.ListAccountEntriesRequest) (*financev1.ListAccountEntriesResponse, error) {
+	size, err := pagination.Size(req.GetPageSize())
+	if err != nil {
+		return nil, invalid(err.Error())
+	}
+	var out *financev1.ListAccountEntriesResponse
+	err = s.tx(ctx, func(tx pgx.Tx) error {
+		r, err := loadAccount(ctx, tx, a, req.GetAccountId(), false)
+		if err != nil {
+			return err
+		}
+		q := entrySelect + ` WHERE e.account_id = $1::uuid`
+		args := []any{r.ID}
+		if req.GetIncludeVoided() == 0 {
+			q += ` AND e.reverses_entry_id IS NULL AND NOT EXISTS (SELECT 1 FROM finance_ledger_entries x WHERE x.reverses_entry_id = e.id)`
+		}
+		if tok := req.GetPageToken(); tok != "" {
+			p, err := pagination.Decode(tok, 3)
+			if err != nil {
+				return invalid("bad page token")
+			}
+			q += ` AND (e.occurred_on, e.posted_at, e.id) < ($2::date, ` + microsToTime("$3") + `, $4::uuid)`
+			args = append(args, p[0], p[1], p[2])
+		}
+		q += ` ORDER BY e.occurred_on DESC, e.posted_at DESC, e.id DESC LIMIT ` + itoa(size+1)
+		rows, err := tx.Query(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		list, err := scanEntries(rows)
+		if err != nil {
+			return err
+		}
+		out = &financev1.ListAccountEntriesResponse{}
+		if len(list) > size {
+			list = list[:size]
+			last := list[len(list)-1]
+			out.NextPageToken = pagination.Encode(last.GetOccurredOn(), micros(last.GetPostedAt().AsTime()), last.GetId())
+		}
+		out.Entries = list
+		return nil
+	})
+	return out, err
+}
