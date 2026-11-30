@@ -1,0 +1,89 @@
+# Values of the go-application chart live under `application:` (alias of the dependency).
+# image.tag is written at release time (update-deployment-values); the default only keeps `helm template` working.
+#
+# One port: 9090 gRPC (cluster internal). The service verifies the JWTs that identity issues for the audience
+# `finance` (token exchange of gatekeeper), so it needs the issuer and the JWKS URL of identity: set them in the
+# Application values of mm-deploy.
+application:
+  # Grafana Alloy scrapes /metrics of METRICS_ADDR (:9100); alerts and dashboards live in the mm-monitoring repository.
+  metrics:
+    enabled: true
+  deployment:
+    # The image runs as the distroless `nonroot` user (65532).
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+    volumes:
+      # In-cluster gRPC TLS (certificate of cert-manager). Optional: the pod starts without it.
+      - name: grpc-tls
+        secret:
+          secretName: finance-grpc-tls
+          optional: true
+      # How the service proves itself to courier (notifications): a projected ServiceAccount token for the audience
+      # courier, which courier checks with a TokenReview; the caller is listed in COURIER_AUTH_ALLOWED (mm-deploy).
+      - name: courier-token
+        projected:
+          sources:
+            - serviceAccountToken:
+                audience: courier
+                expirationSeconds: 3600
+                path: token
+    container:
+      image:
+        repository: huponx/finance
+        tag: "0.0.0"
+      port: 9090
+      volumeMounts:
+        - name: grpc-tls
+          mountPath: /var/run/tls
+          readOnly: true
+        - name: courier-token
+          mountPath: /var/run/secrets/courier
+          readOnly: true
+      # config.data below becomes the ConfigMap <name>-env-vars, loaded as environment variables.
+      envFrom:
+        - configMapRef:
+            name: '{{ include "common.name" . }}-env-vars'
+      startupProbe:
+        tcpSocket:
+          port: 9090
+        failureThreshold: 30
+        periodSeconds: 2
+      livenessProbe:
+        tcpSocket:
+          port: 9090
+        periodSeconds: 20
+      readinessProbe:
+        tcpSocket:
+          port: 9090
+        periodSeconds: 10
+      resources:
+        limits:
+          cpu: 500m
+          memory: 256Mi
+        requests:
+          cpu: 50m
+          memory: 96Mi
+  # The ServiceAccount (application:finance) is what courier lets send the notifications.
+  serviceAccount:
+    create: true
+  service:
+    enabled: true
+    port: 9090
+  config:
+    data:
+      HOST: "0.0.0.0"
+      PORT: "9090"
+      LOG_ENCODING: json
+      FINANCE_AUTH_AUDIENCE: finance
+      # the CA trusted when FINANCE_*_INSECURE=false
+      GRPC_TLS_CA_FILE: /var/run/tls/ca.crt
+      FINANCE_IDENTITY_AUDIENCE: identity
+      FINANCE_COURIER_TOKEN_FILE: /var/run/secrets/courier/token
+  # Secret values stay out of git: reference existing Secrets (mm-deploy overrides this list).
+  secrets: []
+  autoscaling:
+    enabled: false
+  pdb:
+    enabled: false
