@@ -32,6 +32,9 @@ const (
 	TypeMemberActivity = "finance.member_activity"
 	TypePlannedDue     = "finance.planned_due"
 	TypeSavings        = "finance.savings_reminder"
+
+	TypeInstallmentDue     = "finance.installment_due"
+	TypeInstallmentOverdue = "finance.installment_overdue"
 )
 
 // Sender is what the notifier needs of courier: *notifyclient.Client, or a fake in tests.
@@ -378,6 +381,58 @@ func (n *Notifier) PlannedDue(ctx context.Context) error {
 			})
 			if err != nil {
 				n.log.Warn("planned due notification", zap.String("transaction", id), zap.Error(err))
+			}
+		}
+		if len(ids) < plannedPage {
+			return nil
+		}
+		after = ids[len(ids)-1]
+	}
+}
+
+// InstallmentDue announces the installment periods that are due (their day, in the time zone of the workspace) and, a day
+// later while still open, overdue: once each, to the members who can see the card. A partly paid period tells what is LEFT
+// of it ("2M left of 5M"). It only notifies: it never marks a period paid and never touches the ledger. Each period is
+// handled in its own database transaction (store.AnnounceInstallmentDue), like PlannedDue.
+func (n *Notifier) InstallmentDue(ctx context.Context) error {
+	now := n.now()
+	labels := map[string]string{}
+	after := ""
+	for {
+		ids, err := n.st.InstallmentDueIDs(ctx, now, after, plannedPage)
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			_, err := n.st.AnnounceInstallmentDue(ctx, now, id, func(ctx context.Context, d store.InstallmentDue) error {
+				if _, ok := labels[d.WorkspaceID]; !ok {
+					labels[d.WorkspaceID] = n.workspaceLabel(ctx, d.WorkspaceID)
+				}
+				if len(d.Viewers) == 0 {
+					return nil
+				}
+				typ := TypeInstallmentDue
+				if d.State == store.PlannedStateOverdue {
+					typ = TypeInstallmentOverdue
+				}
+				sctx, cancel := context.WithTimeout(ctx, n.timeout)
+				defer cancel()
+				_, err := n.sender.Notify(sctx, notifyclient.Request{
+					EventType: typ, UserIDs: d.Viewers,
+					IdempotencyKey: "finance:" + d.WorkspaceID + ":installment:" + d.PeriodID + ":" + d.State,
+					Data: map[string]string{
+						"workspace": labels[d.WorkspaceID], "name": d.PlanName, "period": strconv.Itoa(d.Seq) + "/" + strconv.Itoa(d.Count),
+						"remaining": Money(d.Remaining, d.Currency), "amount_due": Money(d.AmountDue, d.Currency), "account": d.Account,
+						"due_on": d.Due.Format("2006-01-02"), "link": n.link(d.WorkspaceID, "/installments/"+d.PlanID),
+					},
+				})
+				return err
+			})
+			if err != nil {
+				n.log.Warn("installment due notification", zap.String("period", id), zap.Error(err))
 			}
 		}
 		if len(ids) < plannedPage {

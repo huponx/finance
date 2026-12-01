@@ -14,14 +14,14 @@ const NotificationLogTTL = 90 * 24 * time.Hour
 
 // defaultNotifySettings are what a workspace without a settings row reads.
 func defaultNotifySettings() *financev1.NotificationSettings {
-	return &financev1.NotificationSettings{Budget: true, DebtDue: true, AccountAccess: true, MemberActivity: false, PlannedDue: true, Savings: true}
+	return &financev1.NotificationSettings{Budget: true, DebtDue: true, AccountAccess: true, MemberActivity: false, PlannedDue: true, Savings: true, Installments: true}
 }
 
 // NotifySettings returns the notification switches of the workspace (the defaults without a row).
 func (s *Store) NotifySettings(ctx context.Context, workspaceID string) (*financev1.NotificationSettings, error) {
 	n := &financev1.NotificationSettings{}
-	err := s.pool.QueryRow(ctx, `SELECT notify_budget, notify_debt_due, notify_account_access, notify_member_activity, notify_planned_due, notify_savings
-		FROM finance_settings WHERE workspace_id = $1`, workspaceID).Scan(&n.Budget, &n.DebtDue, &n.AccountAccess, &n.MemberActivity, &n.PlannedDue, &n.Savings)
+	err := s.pool.QueryRow(ctx, `SELECT notify_budget, notify_debt_due, notify_account_access, notify_member_activity, notify_planned_due, notify_savings, notify_installment
+		FROM finance_settings WHERE workspace_id = $1`, workspaceID).Scan(&n.Budget, &n.DebtDue, &n.AccountAccess, &n.MemberActivity, &n.PlannedDue, &n.Savings, &n.Installments)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return defaultNotifySettings(), nil
 	}
@@ -30,12 +30,13 @@ func (s *Store) NotifySettings(ctx context.Context, workspaceID string) (*financ
 
 // SetNotifySettings stores the six switches (the row is created when it does not exist).
 func (s *Store) SetNotifySettings(ctx context.Context, workspaceID string, n *financev1.NotificationSettings) error {
-	_, err := s.pool.Exec(ctx, `INSERT INTO finance_settings (workspace_id, notify_budget, notify_debt_due, notify_account_access, notify_member_activity, notify_planned_due, notify_savings)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	_, err := s.pool.Exec(ctx, `INSERT INTO finance_settings (workspace_id, notify_budget, notify_debt_due, notify_account_access, notify_member_activity, notify_planned_due, notify_savings, notify_installment)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (workspace_id) DO UPDATE SET notify_budget = EXCLUDED.notify_budget, notify_debt_due = EXCLUDED.notify_debt_due,
 			notify_account_access = EXCLUDED.notify_account_access, notify_member_activity = EXCLUDED.notify_member_activity,
-			notify_planned_due = EXCLUDED.notify_planned_due, notify_savings = EXCLUDED.notify_savings`,
-		workspaceID, n.GetBudget(), n.GetDebtDue(), n.GetAccountAccess(), n.GetMemberActivity(), n.GetPlannedDue(), n.GetSavings())
+			notify_planned_due = EXCLUDED.notify_planned_due, notify_savings = EXCLUDED.notify_savings,
+			notify_installment = EXCLUDED.notify_installment`,
+		workspaceID, n.GetBudget(), n.GetDebtDue(), n.GetAccountAccess(), n.GetMemberActivity(), n.GetPlannedDue(), n.GetSavings(), n.GetInstallments())
 	return wrapDB(err)
 }
 
@@ -168,12 +169,18 @@ type DueDebt struct {
 	AccountID    string
 }
 
+// nextDebtDueSQL is the date a debt is next due: the first row of its schedule that the principal paid does not cover
+// yet, else its own due date. The schedule is informational (reminders only), it is never a second ledger.
+const nextDebtDueSQL = `COALESCE((SELECT min(s.due_on) FROM finance_debt_schedule s WHERE s.debt_id = d.id AND s.status <> 'cancelled'
+	AND (SELECT sum(s2.principal_minor) FROM finance_debt_schedule s2 WHERE s2.debt_id = d.id AND s2.seq <= s.seq AND s2.status <> 'cancelled')
+		> COALESCE((SELECT sum(p.principal_minor) FROM finance_debt_payments p WHERE p.debt_id = d.id AND p.voided_at IS NULL), 0)), d.due_on)`
+
 // DueDebts selects the open debts (not voided, something outstanding) of the workspaces that want debt notifications
 // whose due date is on or before today + days. today is a date (UTC midnight).
 func (s *Store) DueDebts(ctx context.Context, today time.Time, days int) ([]DueDebt, error) {
-	rows, err := s.pool.Query(ctx, `SELECT d.workspace_id::text, d.id::text, d.kind, d.counterparty, d.currency, `+outstandingSQL+`, d.due_on, d.account_id::text
+	rows, err := s.pool.Query(ctx, `SELECT d.workspace_id::text, d.id::text, d.kind, d.counterparty, d.currency, `+outstandingSQL+`, `+nextDebtDueSQL+`, d.account_id::text
 		FROM finance_debts d LEFT JOIN finance_settings st ON st.workspace_id = d.workspace_id
-		WHERE d.voided_at IS NULL AND d.due_on IS NOT NULL AND d.due_on <= $1::date + $2::int
+		WHERE d.voided_at IS NULL AND `+nextDebtDueSQL+` IS NOT NULL AND `+nextDebtDueSQL+` <= $1::date + $2::int
 		  AND COALESCE(st.notify_debt_due, true) AND `+outstandingSQL+` > 0
 		ORDER BY d.workspace_id, d.due_on, d.id`, today, days)
 	if err != nil {

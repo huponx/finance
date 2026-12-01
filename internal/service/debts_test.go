@@ -305,3 +305,46 @@ func TestListDebtsNewestFirstWithinADay(t *testing.T) {
 		t.Errorf("listed %v, want newest first %v", got, made)
 	}
 }
+
+// A debt that existed before the app and was partly paid back: principal_minor is what remains, paid_before_minor is
+// shown only. Nothing is posted, so the account is untouched; payments and void work on the remainder.
+func TestExistingDebtPaidBefore(t *testing.T) {
+	e := newEnv(t)
+	u, ctx := e.user("a")
+	ws := e.personal(u)
+	b := e.account(ctx, ws, "Bank", bank, 20_000_000)
+	req := func(mod func(*financev1.CreateDebtRequest)) *financev1.CreateDebtRequest {
+		r := &financev1.CreateDebtRequest{WorkspaceId: ws, IdempotencyKey: key(), Kind: borrow, Counterparty: "Nam", PrincipalMinor: 6_000_000,
+			AccountId: b.Id, OpenedOn: e.now.Format("2006-01-02"), Existing: true, PaidBeforeMinor: 4_000_000}
+		mod(r)
+		return r
+	}
+	r := req(func(*financev1.CreateDebtRequest) {})
+	c, err := e.svc.CreateDebt(ctx, r)
+	e.ok(err)
+	d := c.Debt
+	if d.PaidBeforeMinor != 4_000_000 || d.OutstandingMinor != 6_000_000 || d.PrincipalPaidMinor != 0 || e.balance(ctx, ws, b.Id) != 20_000_000 {
+		t.Fatalf("paid before %d outstanding %d paid %d bank %d", d.PaidBeforeMinor, d.OutstandingMinor, d.PrincipalPaidMinor, e.balance(ctx, ws, b.Id))
+	}
+	again, err := e.svc.CreateDebt(ctx, r)
+	e.ok(err)
+	if again.Debt.Id != d.Id || !again.Replayed {
+		t.Errorf("replay made another debt: %v replayed %v", again.Debt.Id, again.Replayed)
+	}
+	p, err := e.pay(ctx, ws, d.Id, b.Id, 1_000_000, 0, 0)
+	e.ok(err)
+	if p.Debt.OutstandingMinor != 5_000_000 || p.Debt.PaidBeforeMinor != 4_000_000 || e.balance(ctx, ws, b.Id) != 19_000_000 {
+		t.Errorf("after paying: outstanding %d paid before %d bank %d", p.Debt.OutstandingMinor, p.Debt.PaidBeforeMinor, e.balance(ctx, ws, b.Id))
+	}
+	_, err = e.svc.VoidDebtPayment(ctx, &financev1.VoidDebtPaymentRequest{WorkspaceId: ws, PaymentId: p.Payment.Id})
+	e.ok(err)
+	vd, err := e.svc.VoidDebt(ctx, &financev1.VoidDebtRequest{WorkspaceId: ws, DebtId: d.Id})
+	e.ok(err)
+	if vd.Debt.Status != financev1.DebtStatus_DEBT_STATUS_VOIDED || e.balance(ctx, ws, b.Id) != 20_000_000 {
+		t.Errorf("void: %v bank %d", vd.Debt.Status, e.balance(ctx, ws, b.Id))
+	}
+	_, err = e.svc.CreateDebt(ctx, req(func(r *financev1.CreateDebtRequest) { r.Existing = false }))
+	e.want(err, codes.InvalidArgument, "paid before without existing")
+	_, err = e.svc.CreateDebt(ctx, req(func(r *financev1.CreateDebtRequest) { r.PaidBeforeMinor = -1 }))
+	e.want(err, codes.InvalidArgument, "negative paid before")
+}
