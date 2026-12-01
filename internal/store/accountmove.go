@@ -373,6 +373,43 @@ func planMove(ctx context.Context, tx pgx.Tx, a, t Actor, requested []string) (*
 	if err := brows.Err(); err != nil {
 		return nil, err
 	}
+	// An installment plan stands on its card, the account its merchant charges and the transfers and expenses it links: they
+	// stay in this workspace.
+	irows, err := tx.Query(ctx, `SELECT DISTINCT acc::text FROM (
+			SELECT account_id acc FROM finance_installment_plans WHERE workspace_id = $1
+			UNION ALL SELECT charge_account_id FROM finance_installment_plans WHERE workspace_id = $1
+			UNION ALL SELECT x.acc FROM finance_transactions t CROSS JOIN LATERAL (VALUES (t.account_id), (t.from_account_id), (t.to_account_id)) AS x (acc)
+				WHERE t.workspace_id = $1 AND t.id IN (
+					SELECT transaction_id FROM finance_installment_payments WHERE workspace_id = $1
+					UNION SELECT transfer_transaction_id FROM finance_installment_settlements WHERE workspace_id = $1
+					UNION SELECT interest_expense_tx_id FROM finance_installment_settlements WHERE workspace_id = $1
+					UNION SELECT fee_expense_tx_id FROM finance_installment_settlements WHERE workspace_id = $1
+					UNION SELECT charge_transaction_id FROM finance_installment_periods WHERE workspace_id = $1
+					UNION SELECT accrual_transaction_id FROM finance_installment_periods WHERE workspace_id = $1
+					UNION SELECT original_transaction_id FROM finance_installment_plans WHERE workspace_id = $1
+					UNION SELECT fee_transaction_id FROM finance_installment_plans WHERE workspace_id = $1)
+		) u WHERE acc = ANY($2::uuid[]) ORDER BY 1`, a.WorkspaceID, p.ids)
+	if err != nil {
+		return nil, err
+	}
+	for irows.Next() {
+		var id string
+		if err := irows.Scan(&id); err != nil {
+			irows.Close()
+			return nil, err
+		}
+		m := p.accounts[id]
+		b := &financev1.AccountMoveBlocker{Code: ReasonHasInstallment, Message: "installment plans use an account of the group: it stays in this workspace"}
+		if m.Viewable {
+			b.AccountId = id
+			b.Message = "installment plans use the account " + m.Name + ": it stays in this workspace"
+		}
+		p.blockers = append(p.blockers, b)
+	}
+	irows.Close()
+	if err := irows.Err(); err != nil {
+		return nil, err
+	}
 	for c := range curs {
 		p.currencies = append(p.currencies, c)
 	}
@@ -483,8 +520,8 @@ func (s *Store) MoveAccounts(ctx context.Context, a, t Actor, req *financev1.Mov
 				msgs[i] = b.Message
 			}
 			reason := ReasonNotOwner
-			if p.blockers[0].Code == ReasonHasAllocation {
-				reason = ReasonHasAllocation
+			if p.blockers[0].Code == ReasonHasAllocation || p.blockers[0].Code == ReasonHasInstallment {
+				reason = p.blockers[0].Code
 			}
 			return nil, apperrorDenied(strings.Join(msgs, "; ")).WithReason(reason)
 		}

@@ -84,13 +84,14 @@ func withWorkspace[Req interface{ GetWorkspaceId() string }, Resp any](ctx conte
 
 // What a change touched: the hint of an event (no data travels; the devices read again).
 const (
-	EntityAccounts   = "accounts"
-	EntityLedger     = "ledger" // transactions, refunds, transfers: they also move balances, the dashboard, reports, budgets
-	EntityCategories = "categories"
-	EntityBudgets    = "budgets"
-	EntityDebts      = "debts"
-	EntitySavings    = "savings" // goals and allocations: they change no balance, the accounts' available amounts and the dashboard
-	EntitySettings   = "settings"
+	EntityAccounts     = "accounts"
+	EntityLedger       = "ledger" // transactions, refunds, transfers: they also move balances, the dashboard, reports, budgets
+	EntityCategories   = "categories"
+	EntityBudgets      = "budgets"
+	EntityDebts        = "debts"
+	EntitySavings      = "savings"      // goals and allocations: they change no balance, the accounts' available amounts and the dashboard
+	EntityInstallments = "installments" // plans, periods and their payments (the transfers and expenses they make are "ledger" too)
+	EntitySettings     = "settings"
 )
 
 // event is the message of the topic of a workspace.
@@ -129,7 +130,7 @@ func withWorkspaceWrite[Req interface{ GetWorkspaceId() string }, Resp any](ctx 
 // afterWrite checks the budgets of the workspace after a write that can change the spending: a transaction, a refund, a
 // transfer with a fee (ledger) and a debt payment, whose interest and fee are expenses.
 func (s *Service) afterWrite(ctx context.Context, a store.Actor, entity string) {
-	if s.notif == nil || (entity != EntityLedger && entity != EntityDebts) {
+	if s.notif == nil || (entity != EntityLedger && entity != EntityDebts && entity != EntityInstallments) {
 		return
 	}
 	s.notif.Go(ctx, func(ctx context.Context) { s.notif.Budget(ctx, a) })
@@ -517,4 +518,96 @@ func (s *Service) AddSavingsContribution(ctx context.Context, req *financev1.Add
 
 func (s *Service) WithdrawSavings(ctx context.Context, req *financev1.WithdrawSavingsRequest) (*financev1.WithdrawSavingsResponse, error) {
 	return withWorkspaceWrite(ctx, s, req, EntitySavings, s.st.WithdrawSavings)
+}
+
+// ---- installments ----
+
+func (s *Service) ListInstallmentPlans(ctx context.Context, req *financev1.ListInstallmentPlansRequest) (*financev1.ListInstallmentPlansResponse, error) {
+	return withWorkspace(ctx, s, req, s.st.ListInstallmentPlans)
+}
+
+func (s *Service) GetInstallmentPlan(ctx context.Context, req *financev1.GetInstallmentPlanRequest) (*financev1.GetInstallmentPlanResponse, error) {
+	return withWorkspace(ctx, s, req, s.st.GetInstallmentPlan)
+}
+
+func (s *Service) ListLinkableTransfers(ctx context.Context, req *financev1.ListLinkableTransfersRequest) (*financev1.ListLinkableTransfersResponse, error) {
+	return withWorkspace(ctx, s, req, s.st.ListLinkableTransfers)
+}
+
+func (s *Service) PreviewInstallmentSettlement(ctx context.Context, req *financev1.PreviewInstallmentSettlementRequest) (*financev1.PreviewInstallmentSettlementResponse, error) {
+	return withWorkspace(ctx, s, req, s.st.PreviewInstallmentSettlement)
+}
+
+// The writes below create or void real transactions (an expense, a transfer): the devices read the ledger and the accounts
+// again as well as the installments.
+func (s *Service) CreateInstallmentPlan(ctx context.Context, req *financev1.CreateInstallmentPlanRequest) (*financev1.CreateInstallmentPlanResponse, error) {
+	resp, err := withWorkspaceWrite(ctx, s, req, EntityInstallments, s.st.CreateInstallmentPlan)
+	if err == nil {
+		s.publish(ctx, req.GetWorkspaceId(), EntityLedger)
+	}
+	return resp, err
+}
+
+func (s *Service) UpdateInstallmentPlan(ctx context.Context, req *financev1.UpdateInstallmentPlanRequest) (*financev1.UpdateInstallmentPlanResponse, error) {
+	return withWorkspaceWrite(ctx, s, req, EntityInstallments, s.st.UpdateInstallmentPlan)
+}
+
+func (s *Service) CancelInstallmentPlan(ctx context.Context, req *financev1.CancelInstallmentPlanRequest) (*financev1.CancelInstallmentPlanResponse, error) {
+	return withWorkspaceWrite(ctx, s, req, EntityInstallments, s.st.CancelInstallmentPlan)
+}
+
+func (s *Service) MarkInstallmentCharged(ctx context.Context, req *financev1.MarkInstallmentChargedRequest) (*financev1.MarkInstallmentChargedResponse, error) {
+	resp, err := withWorkspaceWrite(ctx, s, req, EntityInstallments, s.st.MarkInstallmentCharged)
+	if err == nil {
+		s.publish(ctx, req.GetWorkspaceId(), EntityLedger)
+	}
+	return resp, err
+}
+
+func (s *Service) RecordInstallmentCharge(ctx context.Context, req *financev1.RecordInstallmentChargeRequest) (*financev1.RecordInstallmentChargeResponse, error) {
+	resp, err := withWorkspaceWrite(ctx, s, req, EntityInstallments, s.st.RecordInstallmentCharge)
+	if err == nil {
+		s.publish(ctx, req.GetWorkspaceId(), EntityLedger)
+	}
+	return resp, err
+}
+
+func (s *Service) UndoInstallmentCharge(ctx context.Context, req *financev1.UndoInstallmentChargeRequest) (*financev1.UndoInstallmentChargeResponse, error) {
+	resp, err := withWorkspaceWrite(ctx, s, req, EntityInstallments, s.st.UndoInstallmentCharge)
+	if err == nil {
+		s.publish(ctx, req.GetWorkspaceId(), EntityLedger)
+	}
+	return resp, err
+}
+
+func (s *Service) RecordInstallmentPayment(ctx context.Context, req *financev1.RecordInstallmentPaymentRequest) (*financev1.RecordInstallmentPaymentResponse, error) {
+	resp, err := withWorkspaceWrite(ctx, s, req, EntityInstallments, s.st.RecordInstallmentPayment)
+	if err == nil {
+		s.publish(ctx, req.GetWorkspaceId(), EntityLedger)
+	}
+	return resp, err
+}
+
+func (s *Service) UndoInstallmentPayment(ctx context.Context, req *financev1.UndoInstallmentPaymentRequest) (*financev1.UndoInstallmentPaymentResponse, error) {
+	return withWorkspaceWrite(ctx, s, req, EntityInstallments, s.st.UndoInstallmentPayment)
+}
+
+func (s *Service) WaiveInstallment(ctx context.Context, req *financev1.WaiveInstallmentRequest) (*financev1.WaiveInstallmentResponse, error) {
+	return withWorkspaceWrite(ctx, s, req, EntityInstallments, s.st.WaiveInstallment)
+}
+
+func (s *Service) SettleInstallmentPlan(ctx context.Context, req *financev1.SettleInstallmentPlanRequest) (*financev1.SettleInstallmentPlanResponse, error) {
+	resp, err := withWorkspaceWrite(ctx, s, req, EntityInstallments, s.st.SettleInstallmentPlan)
+	if err == nil {
+		s.publish(ctx, req.GetWorkspaceId(), EntityLedger)
+	}
+	return resp, err
+}
+
+func (s *Service) UndoInstallmentSettlement(ctx context.Context, req *financev1.UndoInstallmentSettlementRequest) (*financev1.UndoInstallmentSettlementResponse, error) {
+	resp, err := withWorkspaceWrite(ctx, s, req, EntityInstallments, s.st.UndoInstallmentSettlement)
+	if err == nil {
+		s.publish(ctx, req.GetWorkspaceId(), EntityLedger)
+	}
+	return resp, err
 }

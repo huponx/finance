@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/huponx/gocommon/apperror"
 	"github.com/huponx/gocommon/workspaceclient"
 	financev1 "github.com/huponx/protogen/go/finance/v1"
 	"google.golang.org/grpc/codes"
@@ -292,7 +293,7 @@ func TestArchiveAndDeleteRules(t *testing.T) {
 	a := e.account(ctx, ws, "Bank", bank, 100)
 	b := e.account(ctx, ws, "Unused", cash, 0)
 	e.expense(ctx, ws, a.Id, 10, food)
-	// a used account cannot be deleted, an unused one can; an opening balance counts as used
+	// an account with activity cannot be deleted, one with nothing but its opening balance can (see TestDeleteUnusedAccount)
 	_, err := e.svc.DeleteAccount(ctx, &financev1.DeleteAccountRequest{WorkspaceId: ws, AccountId: a.Id})
 	e.want(err, codes.FailedPrecondition, "delete a used account")
 	_, err = e.svc.DeleteAccount(ctx, &financev1.DeleteAccountRequest{WorkspaceId: ws, AccountId: b.Id})
@@ -353,4 +354,173 @@ func TestArchiveAndDeleteRules(t *testing.T) {
 		t.Errorf("moved %d", m.SplitsMoved)
 	}
 	e.reconcile(ws)
+}
+
+func (e *tenv) ledgerCount(account string) int {
+	return e.count(`SELECT count(*) FROM finance_ledger_entries WHERE account_id = $1::uuid`, account)
+}
+
+func TestDeleteUnusedAccount(t *testing.T) {
+	e := newEnv(t)
+	u, ctx := e.user("a")
+	ws := e.personal(u)
+	food := e.cat(ws, "Food")
+	del := func(id string) error {
+		_, err := e.svc.DeleteAccount(ctx, &financev1.DeleteAccountRequest{WorkspaceId: ws, AccountId: id})
+		return err
+	}
+	// nothing but the opening balance: deleted, entry gone, books still agree
+	fresh := e.account(ctx, ws, "Fresh", bank, 500)
+	if e.ledgerCount(fresh.Id) != 1 {
+		t.Fatal("the opening balance is not posted")
+	}
+	e.ok(del(fresh.Id))
+	if e.ledgerCount(fresh.Id) != 0 || e.count(`SELECT count(*) FROM finance_accounts WHERE id = $1::uuid`, fresh.Id) != 0 {
+		t.Error("the account or its opening entry is still there")
+	}
+	e.reconcile(ws)
+
+	// activity blocks it
+	src := e.account(ctx, ws, "Src", bank, 1_000)
+	dst := e.account(ctx, ws, "Dst", cash, 0)
+	e.expense(ctx, ws, src.Id, 10, food)
+	e.want(del(src.Id), codes.FailedPrecondition, "delete an account with an expense")
+	e.transfer(ctx, ws, src.Id, dst.Id, 5, nil)
+	e.want(del(dst.Id), codes.FailedPrecondition, "delete an account with a transfer")
+	adj := e.account(ctx, ws, "Adj", cash, 100)
+	_, err := e.svc.AdjustAccountBalance(ctx, &financev1.AdjustAccountBalanceRequest{WorkspaceId: ws, IdempotencyKey: key(), AccountId: adj.Id,
+		RealBalanceMinor: 90, Reason: "count", OccurredOn: e.now.Format("2006-01-02")})
+	e.ok(err)
+	e.want(del(adj.Id), codes.FailedPrecondition, "delete an account with an adjustment")
+	dbt := e.account(ctx, ws, "Debt", cash, 0)
+	e.debt(ctx, ws, borrow, dbt.Id, 100)
+	e.want(del(dbt.Id), codes.FailedPrecondition, "delete an account with a debt")
+	sav := e.account(ctx, ws, "Sav", bank, 0)
+	g := e.goal(ctx, ws, "Trip", 1_000)
+	// a contribution needs money on the account; the opening balance is the only entry before it
+	sav2 := e.account(ctx, ws, "Sav2", bank, 300)
+	_, err = e.contribute(ctx, ws, g.Id, sav2.Id, 100)
+	e.ok(err)
+	e.want(del(sav2.Id), codes.FailedPrecondition, "delete an account with a savings contribution")
+	_ = sav
+	cc := e.account(ctx, ws, "Card", card, 30_000_000)
+	e.imported(ctx, ws, cc.Id)
+	e.want(del(cc.Id), codes.FailedPrecondition, "delete a card with an installment plan")
+	e.reconcile(ws)
+
+	// who cannot manage the account cannot delete it
+	f := newFamily(t)
+	sh := f.account(f.ac, f.ws, "Family", cash, 10, shared)
+	_, err = f.svc.DeleteAccount(f.mc, &financev1.DeleteAccountRequest{WorkspaceId: f.ws, AccountId: sh.Id})
+	f.want(err, codes.PermissionDenied, "a member deletes a shared account")
+}
+
+func TestChangeAccountType(t *testing.T) {
+	e := newEnv(t)
+	u, ctx := e.user("a")
+	ws := e.personal(u)
+	food := e.cat(ws, "Food")
+	upd := func(a *financev1.Account, typ financev1.AccountType, limit int64) (*financev1.Account, error) {
+		r, err := e.svc.UpdateAccount(ctx, &financev1.UpdateAccountRequest{WorkspaceId: ws, AccountId: a.Id, ExpectedVersion: a.Version, Name: a.Name, Type: typ, CreditLimitMinor: limit})
+		if err != nil {
+			return nil, err
+		}
+		return r.Account, nil
+	}
+	// same class: a label, the ledger is untouched (even with activity)
+	used := e.account(ctx, ws, "Used", bank, 100)
+	e.expense(ctx, ws, used.Id, 10, food)
+	before := e.ledgerCount(used.Id)
+	got, err := upd(used, financev1.AccountType_ACCOUNT_TYPE_EWALLET, 0)
+	e.ok(err)
+	if got.Type != financev1.AccountType_ACCOUNT_TYPE_EWALLET || e.ledgerCount(used.Id) != before || got.BalanceMinor != 90 {
+		t.Errorf("asset to asset: type %v entries %d balance %d", got.Type, e.ledgerCount(used.Id), got.BalanceMinor)
+	}
+	// unspecified keeps the type
+	got, err = upd(got, financev1.AccountType_ACCOUNT_TYPE_UNSPECIFIED, 0)
+	e.ok(err)
+	if got.Type != financev1.AccountType_ACCOUNT_TYPE_EWALLET {
+		t.Error("an unspecified type changed the type")
+	}
+	// a stale version is refused
+	_, err = e.svc.UpdateAccount(ctx, &financev1.UpdateAccountRequest{WorkspaceId: ws, AccountId: used.Id, ExpectedVersion: used.Version, Name: "x"})
+	e.want(err, codes.Aborted, "a stale version")
+
+	// an unused bank account becomes a card: one entry, the amount is now owed
+	b := e.account(ctx, ws, "Mistake", bank, 100)
+	c, err := upd(b, card, 5_000)
+	e.ok(err)
+	if e.ledgerCount(b.Id) != 1 || c.BalanceMinor != 100 || c.CreditLimitMinor != 5_000 || c.Type != card {
+		t.Errorf("bank to card: entries %d owed %d limit %d", e.ledgerCount(b.Id), c.BalanceMinor, c.CreditLimitMinor)
+	}
+	if e.count(`SELECT count(*) FROM finance_ledger_entries WHERE account_id = $1::uuid AND entry_type = 'opening_balance' AND direction = 'debit'`, b.Id) != 1 {
+		t.Error("the opening balance of a card is not a debit")
+	}
+	// and back: the limit goes, the balance is 100 again
+	back, err := upd(c, bank, 0)
+	e.ok(err)
+	if back.CreditLimitMinor != 0 || back.BalanceMinor != 100 || e.ledgerCount(b.Id) != 1 {
+		t.Errorf("card to bank: limit %d balance %d", back.CreditLimitMinor, back.BalanceMinor)
+	}
+	if e.count(`SELECT count(*) FROM finance_accounts WHERE id = $1::uuid AND credit_limit_minor IS NULL AND class = 'asset'`, b.Id) != 1 {
+		t.Error("the limit is not NULL on an asset")
+	}
+	e.reconcile(ws)
+
+	// a used account keeps its class
+	reason := func(err error) {
+		t.Helper()
+		e.want(err, codes.FailedPrecondition, "class change of a used account")
+		if ae := apperror.From(err); ae.Reason != "type_class_change" {
+			t.Errorf("the reason is %q, want type_class_change", ae.Reason)
+		}
+	}
+	_, err = upd(got, card, 100)
+	reason(err)
+	dbt := e.account(ctx, ws, "D", cash, 0)
+	e.debt(ctx, ws, borrow, dbt.Id, 10)
+	dd, _ := e.svc.GetAccount(ctx, &financev1.GetAccountRequest{WorkspaceId: ws, AccountId: dbt.Id})
+	_, err = upd(dd.Account, card, 100)
+	reason(err)
+	cc := e.account(ctx, ws, "C", card, 30_000_000)
+	e.imported(ctx, ws, cc.Id)
+	cg, _ := e.svc.GetAccount(ctx, &financev1.GetAccountRequest{WorkspaceId: ws, AccountId: cc.Id})
+	_, err = upd(cg.Account, bank, 0)
+	reason(err)
+	e.reconcile(ws)
+}
+
+func TestUnusedAccountExceptionIsNarrow(t *testing.T) {
+	e := newEnv(t)
+	u, ctx := e.user("a")
+	ws := e.personal(u)
+	food := e.cat(ws, "Food")
+	a := e.account(ctx, ws, "A", bank, 100)
+	e.expense(ctx, ws, a.Id, 10, food)
+	exec := func(setFlag bool, q string, args ...any) error {
+		tx, err := e.pool.Begin(context.Background())
+		e.ok(err)
+		defer tx.Rollback(context.Background())
+		if setFlag {
+			_, err = tx.Exec(context.Background(), `SELECT set_config('finance.account_unused', 'on', true)`)
+			e.ok(err)
+		}
+		_, err = tx.Exec(context.Background(), q, args...)
+		return err
+	}
+	// without the flag nothing is deleted, not even an opening balance
+	if exec(false, `DELETE FROM finance_ledger_entries WHERE account_id = $1::uuid AND entry_type = 'opening_balance'`, a.Id) == nil {
+		t.Error("an opening balance was deleted without the flag")
+	}
+	// with the flag, only an opening balance
+	if exec(true, `DELETE FROM finance_ledger_entries WHERE account_id = $1::uuid AND entry_type <> 'opening_balance'`, a.Id) == nil {
+		t.Error("a ledger entry other than the opening balance was deleted")
+	}
+	// the flag never allows an update
+	if exec(true, `UPDATE finance_ledger_entries SET amount_minor = 1 WHERE account_id = $1::uuid`, a.Id) == nil {
+		t.Error("a ledger entry was updated")
+	}
+	if e.ledgerCount(a.Id) != 2 {
+		t.Error("the ledger changed")
+	}
 }

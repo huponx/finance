@@ -728,6 +728,11 @@ func (s *Store) UpdateTransaction(ctx context.Context, a Actor, req *financev1.U
 		}
 		// a planned transaction has no entries to change
 		money := !r.planned() && (newAccount != r.AccountID || req.GetAmountMinor() != r.Amount || !date.Equal(r.Date))
+		if money {
+			if err := guardInstallmentTx(ctx, tx, r, 0, ""); err != nil {
+				return err
+			}
+		}
 		splits, err := resolveSplits(ctx, tx, a.WorkspaceID, req.GetSplits(), req.GetAmountMinor(), r.Type, false)
 		if err != nil {
 			return err
@@ -831,6 +836,9 @@ func (s *Store) voidTx(ctx context.Context, a Actor, id string, wantTransfer boo
 		}
 		if !mayChange(a, r) {
 			return apperrorDenied("only its creator, an owner or an admin removes a transaction")
+		}
+		if err := guardInstallmentTx(ctx, tx, r, 0, ""); err != nil {
+			return err
 		}
 		if _, err := lockWritable(ctx, tx, a, accountIDsOf(r)...); err != nil {
 			return err
@@ -1228,6 +1236,9 @@ func (s *Store) UpdateTransfer(ctx context.Context, a Actor, req *financev1.Upda
 			newFeeAcct = feeAcct
 		}
 		if err := s.checkPlannedDate(ctx, tx, a, r, date); err != nil {
+			return err
+		}
+		if err := guardInstallmentTx(ctx, tx, r, req.GetAmountMinor(), to.ID); err != nil {
 			return err
 		}
 		money := !r.planned() && (from.ID != r.FromID || to.ID != r.ToID || req.GetAmountMinor() != r.Amount || !date.Equal(r.Date) ||
