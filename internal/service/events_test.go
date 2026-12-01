@@ -52,7 +52,7 @@ func TestEveryWriteRPCPublishes(t *testing.T) {
 			}
 			return true
 		})
-		isRead := strings.HasPrefix(name, "List") || strings.HasPrefix(name, "Get") || name == "PreviewAccountMove" || name == "StreamEvents"
+		isRead := strings.HasPrefix(name, "List") || strings.HasPrefix(name, "Get") || name == "PreviewAccountMove" || name == "PreviewInstallmentSettlement" || name == "StreamEvents"
 		switch {
 		case isRead && (write || publish):
 			t.Errorf("%s is a read RPC and must not publish", name)

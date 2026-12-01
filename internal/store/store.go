@@ -51,6 +51,8 @@ const (
 	ReasonHasPayments       = "has_payments"
 	ReasonPastMonth         = "past_month"
 	ReasonLinkedTransaction = "linked_transaction"
+	ReasonDetail            = "detail"
+	ReasonStartDateFuture   = "start_date_future"
 )
 
 // Actor is the caller inside a workspace: who, with which role. The service fills it from the token and the
@@ -143,6 +145,18 @@ func wrapDB(err error) error {
 func notFound(what string) *apperror.Error { return apperror.NotFound(what + " not found") }
 
 func invalid(msg string) *apperror.Error { return apperror.InvalidArgument(msg) }
+
+// invalidDetail is invalid for an input the form could not check itself: the reason "detail" carries the message, so the web
+// shows it instead of the generic sentence of the code.
+func invalidDetail(msg string) *apperror.Error {
+	return apperror.InvalidArgument(msg).WithReason(ReasonDetail, "message", msg)
+}
+
+// invalidReason is invalid with a reason of its own that the web translates; msg is the English text (the fallback) and kv
+// the parameters the translation fills in.
+func invalidReason(reason, msg string, kv ...string) *apperror.Error {
+	return apperror.InvalidArgument(msg).WithReason(reason, kv...)
+}
 
 func precondition(reason, msg string) *apperror.Error {
 	return apperror.FailedPrecondition(msg).WithReason(reason)

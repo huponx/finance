@@ -567,7 +567,26 @@ func (s *Store) Reconcile(ctx context.Context, workspaceID string) ([]string, er
 			AND COALESCE((SELECT sum(r.amount_minor) FROM finance_transactions r WHERE r.refund_of_transaction_id = t.id AND r.voided_at IS NULL), 0) > t.amount_minor`},
 		// debts: the entry of the debt, the principal entries of the payments, a non-negative outstanding
 		{"debt entry", `SELECT d.id::text FROM finance_debts d WHERE ($1 = '' OR d.workspace_id::text = $1) AND d.voided_at IS NULL
-			AND abs(COALESCE((SELECT sum(CASE WHEN e.direction = 'credit' THEN e.amount_minor ELSE -e.amount_minor END) FROM finance_ledger_entries e WHERE e.debt_id = d.id), 0)) <> d.principal_minor`},
+			AND NOT d.existing AND abs(COALESCE((SELECT sum(CASE WHEN e.direction = 'credit' THEN e.amount_minor ELSE -e.amount_minor END) FROM finance_ledger_entries e WHERE e.debt_id = d.id), 0)) <> d.principal_minor`},
+		{"existing debt has a lend/borrow entry", `SELECT d.id::text FROM finance_debts d WHERE ($1 = '' OR d.workspace_id::text = $1) AND d.existing
+			AND EXISTS (SELECT 1 FROM finance_ledger_entries e WHERE e.debt_id = d.id)`},
+		// installments: a plan is metadata, the periods are written by recomputePeriod only, and the sums hold (V64)
+		{"installment period paid", `SELECT p.id::text FROM finance_installment_periods p WHERE ($1 = '' OR p.workspace_id::text = $1)
+			AND p.paid_minor <> p.direct_paid_minor + COALESCE((SELECT sum(x.amount_minor) FROM finance_installment_payments x WHERE x.period_id = p.id AND x.voided_at IS NULL), 0)`},
+		{"installment period status", `SELECT p.id::text FROM finance_installment_periods p JOIN finance_installment_plans pl ON pl.id = p.plan_id WHERE ($1 = '' OR p.workspace_id::text = $1)
+			AND p.status <> CASE WHEN pl.status IN ('cancelled', 'settled') AND p.paid_minor + p.waived_minor < p.amount_due_minor THEN 'cancelled'
+				WHEN p.paid_minor + p.waived_minor >= p.amount_due_minor THEN CASE WHEN p.waived_minor > 0 THEN 'waived' ELSE 'paid' END
+				WHEN p.paid_minor > 0 THEN 'partially_paid' WHEN p.charged_on IS NOT NULL THEN 'charged' ELSE 'planned' END`},
+		{"installment plan sums", invariantSQL + ` AND ($1 = '' OR pl.workspace_id::text = $1)`},
+		{"historical installment period has payments or entries", `SELECT p.id::text FROM finance_installment_periods p WHERE ($1 = '' OR p.workspace_id::text = $1) AND p.historical
+			AND (EXISTS (SELECT 1 FROM finance_installment_payments x WHERE x.period_id = p.id) OR p.charge_transaction_id IS NOT NULL OR p.accrual_transaction_id IS NOT NULL)`},
+		{"transfer allocated beyond its amount", `SELECT t.id::text FROM finance_transactions t WHERE ($1 = '' OR t.workspace_id::text = $1) AND t.type = 'transfer'
+			AND COALESCE((SELECT sum(x.amount_minor) FROM finance_installment_payments x WHERE x.transaction_id = t.id AND x.voided_at IS NULL), 0)
+			  + COALESCE((SELECT sum(x.transfer_allocated_minor) FROM finance_installment_settlements x WHERE x.transfer_transaction_id = t.id AND x.voided_at IS NULL), 0) > t.amount_minor`},
+		{"installment payment is not into the card of its plan", `SELECT x.id::text FROM finance_installment_payments x JOIN finance_installment_plans pl ON pl.id = x.plan_id
+			JOIN finance_transactions t ON t.id = x.transaction_id WHERE ($1 = '' OR x.workspace_id::text = $1) AND x.voided_at IS NULL AND (t.to_account_id <> pl.account_id OR t.voided_at IS NOT NULL)`},
+		{"imported plans exceed the opening balance", `SELECT a.id::text FROM finance_accounts a WHERE ($1 = '' OR a.workspace_id::text = $1)
+			AND COALESCE((SELECT sum(pl.opening_remaining_minor) FROM finance_installment_plans pl WHERE pl.account_id = a.id AND pl.imported AND pl.status = 'active'), 0) > ` + openingSQL("a")},
 		{"debt principal paid", `SELECT d.id::text FROM finance_debts d WHERE ($1 = '' OR d.workspace_id::text = $1)
 			AND abs(COALESCE((SELECT sum(CASE WHEN e.direction = 'credit' THEN e.amount_minor ELSE -e.amount_minor END) FROM finance_ledger_entries e
 				JOIN finance_debt_payments p ON p.id = e.debt_payment_id WHERE p.debt_id = d.id), 0))

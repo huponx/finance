@@ -189,6 +189,9 @@ func main() {
 				if err := notifier.PlannedDue(ctx); err != nil && ctx.Err() == nil {
 					log.Warn("planned due notifications", zap.Error(err))
 				}
+				if err := notifier.InstallmentDue(ctx); err != nil && ctx.Err() == nil {
+					log.Warn("installment due notifications", zap.Error(err))
+				}
 				if err := notifier.SavingsReminders(ctx); err != nil && ctx.Err() == nil {
 					log.Warn("savings reminders", zap.Error(err))
 				}

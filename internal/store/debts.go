@@ -24,7 +24,7 @@ const debtCols = `d.id::text, d.kind, d.counterparty, d.currency, d.principal_mi
 	COALESCE((SELECT sum(p.principal_minor) FROM finance_debt_payments p WHERE p.debt_id = d.id AND p.voided_at IS NULL), 0)::bigint,
 	COALESCE((SELECT sum(p.interest_minor) FROM finance_debt_payments p WHERE p.debt_id = d.id AND p.voided_at IS NULL), 0)::bigint,
 	COALESCE((SELECT sum(p.fee_minor) FROM finance_debt_payments p WHERE p.debt_id = d.id AND p.voided_at IS NULL), 0)::bigint,
-	d.created_at`
+	d.created_at, d.existing, d.paid_before_minor`
 
 type debtRow struct {
 	ID, Kind, Counterparty, Currency, AccountID, Note    string
@@ -33,12 +33,16 @@ type debtRow struct {
 	Due                                                  *time.Time
 	VoidedAt                                             *time.Time
 	CreatedAt                                            time.Time
+	// Existing: it began before the app; its principal is what remained, no lend/borrow entry was posted.
+	Existing bool
+	// PaidBefore: principal paid back before the app; display only.
+	PaidBefore int64
 }
 
 func scanDebt(row pgx.Row) (debtRow, error) {
 	var d debtRow
 	err := row.Scan(&d.ID, &d.Kind, &d.Counterparty, &d.Currency, &d.Principal, &d.Opened, &d.Due, &d.AccountID, &d.Note, &d.Version, &d.VoidedAt,
-		&d.Outstanding, &d.Paid, &d.Interest, &d.Fee, &d.CreatedAt)
+		&d.Outstanding, &d.Paid, &d.Interest, &d.Fee, &d.CreatedAt, &d.Existing, &d.PaidBefore)
 	return d, err
 }
 
@@ -46,7 +50,7 @@ func (s *Store) debtProto(d debtRow) *financev1.Debt {
 	p := &financev1.Debt{
 		Id: d.ID, Counterparty: d.Counterparty, Currency: d.Currency, PrincipalMinor: d.Principal, OpenedOn: formatDate(d.Opened),
 		AccountId: d.AccountID, Note: d.Note, OutstandingMinor: d.Outstanding, PrincipalPaidMinor: d.Paid, InterestMinor: d.Interest,
-		FeeMinor: d.Fee, Version: d.Version,
+		FeeMinor: d.Fee, Version: d.Version, PaidBeforeMinor: d.PaidBefore,
 	}
 	if d.Kind == "lend" {
 		p.Kind = financev1.DebtKind_DEBT_KIND_LEND
@@ -140,6 +144,38 @@ func (s *Store) CreateDebt(ctx context.Context, a Actor, req *financev1.CreateDe
 	if err != nil {
 		return nil, err
 	}
+	if len(req.GetSchedule()) > 120 {
+		return nil, invalidReason("schedule_too_long", "a schedule has at most 120 rows")
+	}
+	if len(req.GetSchedule()) > 0 && !req.GetExisting() {
+		return nil, invalidReason("schedule_needs_existing", "a schedule belongs to a debt that already existed")
+	}
+	if req.GetPaidBeforeMinor() < 0 {
+		return nil, invalid("the amount paid before cannot be negative")
+	}
+	if req.GetPaidBeforeMinor() > 0 && !req.GetExisting() {
+		return nil, invalidReason("paid_before_needs_existing", "an amount paid before belongs to a debt that already existed")
+	}
+	type schedRow struct {
+		due       time.Time
+		principal int64
+	}
+	var sched []schedRow
+	var schedTotal int64
+	for _, r := range req.GetSchedule() {
+		d, err := s.parseDate(r.GetDueOn())
+		if err != nil || r.GetDueOn() == "" {
+			return nil, invalidReason("schedule_row_date", "a schedule row needs a due date (YYYY-MM-DD)")
+		}
+		if r.GetPrincipalMinor() <= 0 {
+			return nil, invalidReason("schedule_row_amount", "a schedule row needs an amount above zero")
+		}
+		sched = append(sched, schedRow{d, r.GetPrincipalMinor()})
+		schedTotal += r.GetPrincipalMinor()
+	}
+	if schedTotal > req.GetPrincipalMinor() {
+		return nil, invalidReason("schedule_over_principal", "the schedule is more than the remaining principal")
+	}
 	hash := hashReq(req, func(r *financev1.CreateDebtRequest) { r.IdempotencyKey = "" })
 	res, replayed, err := s.Idempotent(ctx, a, req.GetIdempotencyKey(), "CreateDebt", hash, func(tx pgx.Tx) (Result, error) {
 		acc, err := loadAccount(ctx, tx, a, req.GetAccountId(), true)
@@ -153,13 +189,23 @@ func (s *Store) CreateDebt(ctx context.Context, a Actor, req *financev1.CreateDe
 			return nil, invalid("a debt of a person goes through a cash, bank or wallet account, not a credit card")
 		}
 		var id string
-		if err := tx.QueryRow(ctx, `INSERT INTO finance_debts (workspace_id, kind, counterparty, currency, principal_minor, opened_on, due_on, account_id, note, created_by)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8::uuid, $9, $10::uuid) RETURNING id::text`,
-			a.WorkspaceID, kind, cp, acc.Currency, req.GetPrincipalMinor(), opened, due, acc.ID, note, a.UserID).Scan(&id); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO finance_debts (workspace_id, kind, counterparty, currency, principal_minor, opened_on, due_on, account_id, note, created_by, existing, paid_before_minor)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8::uuid, $9, $10::uuid, $11, $12) RETURNING id::text`,
+			a.WorkspaceID, kind, cp, acc.Currency, req.GetPrincipalMinor(), opened, due, acc.ID, note, a.UserID, req.GetExisting(), req.GetPaidBeforeMinor()).Scan(&id); err != nil {
 			return nil, err
 		}
-		if _, err := post(ctx, tx, a, acc, ev, req.GetPrincipalMinor(), opened, link{DebtID: id}, ""); err != nil {
-			return nil, err
+		// a debt that existed before the app moved its money before it: nothing is posted, the balance of the account is
+		// what the user says it is now
+		if !req.GetExisting() {
+			if _, err := post(ctx, tx, a, acc, ev, req.GetPrincipalMinor(), opened, link{DebtID: id}, ""); err != nil {
+				return nil, err
+			}
+		}
+		for i, r := range sched {
+			if _, err := tx.Exec(ctx, `INSERT INTO finance_debt_schedule (debt_id, workspace_id, seq, due_on, principal_minor) VALUES ($1::uuid, $2, $3, $4, $5)`,
+				id, a.WorkspaceID, i+1, r.due, r.principal); err != nil {
+				return nil, err
+			}
 		}
 		return Result{"debt": id}, useSubject(ctx, tx, a, "account", acc.ID)
 	})
@@ -395,8 +441,10 @@ func (s *Store) UndoVoidDebt(ctx context.Context, a Actor, req *financev1.UndoVo
 		if d.Kind == "lend" {
 			ev = ledger.EvLend
 		}
-		if _, err := post(ctx, tx, a, accts[d.AccountID], ev, d.Principal, d.Opened, link{DebtID: d.ID}, ""); err != nil {
-			return err
+		if !d.Existing {
+			if _, err := post(ctx, tx, a, accts[d.AccountID], ev, d.Principal, d.Opened, link{DebtID: d.ID}, ""); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE finance_debts SET voided_at = NULL, version = version + 1 WHERE id = $1::uuid`, d.ID); err != nil {
 			return err

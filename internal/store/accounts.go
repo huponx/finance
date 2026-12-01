@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/huponx/finance/internal/ledger"
@@ -101,6 +103,21 @@ func (s *Store) CreateAccount(ctx context.Context, a Actor, req *financev1.Creat
 	if vis == "shared" && !a.Manager() {
 		return nil, apperrorDenied("only an owner or an admin creates a shared account")
 	}
+	// the day the account starts to be used: its opening entry is dated with it (no date: the moment of creation, as before)
+	var openedOn *time.Time
+	openingDate := s.now().UTC()
+	if v := req.GetOpenedOn(); v != "" {
+		d, err := s.parseDate(v)
+		if err != nil {
+			return nil, err
+		}
+		if _, today, err := s.txDate(ctx, s.pool, a.WorkspaceID, ""); err != nil {
+			return nil, err
+		} else if d.After(today) {
+			return nil, invalid("the start date cannot be in the future").WithReason(ReasonStartDateFuture)
+		}
+		openedOn, openingDate = &d, d
+	}
 	hash := hashReq(req, func(r *financev1.CreateAccountRequest) { r.IdempotencyKey = "" })
 	res, replayed, err := s.Idempotent(ctx, a, req.GetIdempotencyKey(), "CreateAccount", hash, func(tx pgx.Tx) (Result, error) {
 		cur := req.GetCurrency()
@@ -126,8 +143,8 @@ func (s *Store) CreateAccount(ctx context.Context, a Actor, req *financev1.Creat
 		}
 		var id string
 		if err := tx.QueryRow(ctx, `INSERT INTO finance_accounts (workspace_id, name, type, class, currency, credit_limit_minor, visibility,
-			owner_user_id, include_in_overview, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $8) RETURNING id::text`,
-			a.WorkspaceID, name, typ, class, cur, limit, vis, a.UserID, req.GetIncludeInOverview() && vis != "shared").Scan(&id); err != nil {
+			owner_user_id, include_in_overview, created_by, opened_on) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $8, $10) RETURNING id::text`,
+			a.WorkspaceID, name, typ, class, cur, limit, vis, a.UserID, req.GetIncludeInOverview() && vis != "shared", openedOn).Scan(&id); err != nil {
 			return nil, err
 		}
 		if vis != "shared" {
@@ -137,7 +154,7 @@ func (s *Store) CreateAccount(ctx context.Context, a Actor, req *financev1.Creat
 		}
 		acc := acct{ID: id, Name: name, Class: class, Currency: cur}
 		if req.GetOpeningBalanceMinor() > 0 {
-			if _, err := post(ctx, tx, a, acc, ledger.EvOpening, req.GetOpeningBalanceMinor(), s.now().UTC(), link{}, ""); err != nil {
+			if _, err := post(ctx, tx, a, acc, ledger.EvOpening, req.GetOpeningBalanceMinor(), openingDate, link{}, ""); err != nil {
 				return nil, err
 			}
 		}
@@ -173,7 +190,9 @@ func writeGrants(ctx context.Context, tx pgx.Tx, accountID, grantedBy string, gr
 	return nil
 }
 
-// UpdateAccount changes the name or the credit limit; never the opening balance.
+// UpdateAccount changes the name, the credit limit and the type. A type of the same class is a label. A change between a
+// credit card and an asset flips the side the account is posted on, so it needs an unused account: its opening balance is
+// posted again on the new side.
 func (s *Store) UpdateAccount(ctx context.Context, a Actor, req *financev1.UpdateAccountRequest) (*financev1.UpdateAccountResponse, error) {
 	name := strings.TrimSpace(req.GetName())
 	if name == "" || utf8.RuneCountInString(name) > 100 {
@@ -181,6 +200,12 @@ func (s *Store) UpdateAccount(ctx context.Context, a Actor, req *financev1.Updat
 	}
 	if req.GetCreditLimitMinor() < 0 {
 		return nil, invalid("the credit limit cannot be negative")
+	}
+	newType := ""
+	if req.GetType() != financev1.AccountType_ACCOUNT_TYPE_UNSPECIFIED {
+		if newType = accountTypeName(req.GetType()); newType == "" {
+			return nil, invalid("choose the type of the account")
+		}
 	}
 	var out *financev1.UpdateAccountResponse
 	err := s.tx(ctx, func(tx pgx.Tx) error {
@@ -194,11 +219,25 @@ func (s *Store) UpdateAccount(ctx context.Context, a Actor, req *financev1.Updat
 		if r.Version != req.GetExpectedVersion() {
 			return stale(r.Version)
 		}
+		typ := r.Type
+		if newType != "" {
+			typ = newType
+		}
+		class := "asset"
+		if typ == "credit_card" {
+			class = "liability"
+		}
 		var limit any
-		if r.Type == "credit_card" {
+		if typ == "credit_card" {
 			limit = req.GetCreditLimitMinor()
 		}
-		if _, err := tx.Exec(ctx, `UPDATE finance_accounts SET name = $2, credit_limit_minor = $3, version = version + 1 WHERE id = $1::uuid`, r.ID, name, limit); err != nil {
+		if class != r.Class {
+			if err := s.reclassify(ctx, tx, a, r, class); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE finance_accounts SET name = $2, type = $3, class = $4, credit_limit_minor = $5, version = version + 1 WHERE id = $1::uuid`,
+			r.ID, name, typ, class, limit); err != nil {
 			return err
 		}
 		got, err := loadAccount(ctx, tx, a, r.ID, false)
@@ -209,6 +248,61 @@ func (s *Store) UpdateAccount(ctx context.Context, a Actor, req *financev1.Updat
 		return nil
 	})
 	return out, err
+}
+
+// reclassify moves an unused account to the other class: its opening balance entry is deleted and posted again, with
+// the same amount and date, on the side of the new class. The caller updates the row of the account.
+func (s *Store) reclassify(ctx context.Context, tx pgx.Tx, a Actor, r acct, class string) error {
+	if unused, err := accountUnused(ctx, tx, r.ID); err != nil {
+		return err
+	} else if !unused {
+		return precondition("type_class_change", "a credit card and another type cannot be exchanged once the account is used")
+	}
+	var amount int64
+	var date time.Time
+	err := tx.QueryRow(ctx, `SELECT amount_minor, occurred_on FROM finance_ledger_entries WHERE account_id = $1::uuid AND entry_type = 'opening_balance'`, r.ID).Scan(&amount, &date)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err := dropOpening(ctx, tx, r.ID); err != nil {
+		return err
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil // no opening balance: nothing to post again
+	}
+	r.Class = class
+	_, err = post(ctx, tx, a, r, ledger.EvOpening, amount, date, link{}, "")
+	return err
+}
+
+// dropOpening deletes the opening balance entry of an unused account: the one deletion of the ledger the trigger lets
+// through, in this transaction only (V65).
+func dropOpening(ctx context.Context, tx pgx.Tx, id string) error {
+	if _, err := tx.Exec(ctx, `SELECT set_config('finance.account_unused', 'on', true)`); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM finance_ledger_entries WHERE account_id = $1::uuid AND entry_type = 'opening_balance'`, id)
+	return err
+}
+
+// accountUnused reports whether nothing happened on the account except its opening balance: no other ledger entry (and
+// the opening one not reversed), no transaction, debt, payment, savings contribution or installment plan.
+func accountUnused(ctx context.Context, tx pgx.Tx, id string) (bool, error) {
+	var used bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM finance_ledger_entries e WHERE e.account_id = $1::uuid
+			AND (e.entry_type <> 'opening_balance' OR e.reverses_entry_id IS NOT NULL
+				OR EXISTS (SELECT 1 FROM finance_ledger_entries r WHERE r.reverses_entry_id = e.id)))
+		OR EXISTS (SELECT 1 FROM finance_transactions WHERE account_id = $1::uuid OR from_account_id = $1::uuid OR to_account_id = $1::uuid OR fee_account_id = $1::uuid)
+		OR EXISTS (SELECT 1 FROM finance_debts WHERE account_id = $1::uuid)
+		OR EXISTS (SELECT 1 FROM finance_debt_payments WHERE account_id = $1::uuid)
+		OR EXISTS (SELECT 1 FROM finance_savings_entries WHERE account_id = $1::uuid)`, id).Scan(&used); err != nil {
+		return false, err
+	}
+	if used {
+		return false, nil
+	}
+	has, err := accountHasPlans(ctx, tx, id, false)
+	return !has, err
 }
 
 // SetAccountAccess sets the visibility, the include-in-overview switch and the grants of an account.
@@ -381,6 +475,11 @@ func (s *Store) ArchiveAccount(ctx context.Context, a Actor, req *financev1.Arch
 		if r.balance() != 0 {
 			return precondition(ReasonBalanceNotZero, "transfer the remaining balance first")
 		}
+		if has, err := accountHasPlans(ctx, tx, r.ID, true); err != nil {
+			return err
+		} else if has {
+			return precondition(ReasonHasInstallment, "the account has installment plans: settle or cancel them first")
+		}
 		var open int
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM finance_debts d WHERE d.account_id = $1::uuid AND d.voided_at IS NULL
 			AND d.principal_minor + COALESCE((SELECT sum(delta_minor) FROM finance_debt_adjustments x WHERE x.debt_id = d.id), 0)
@@ -431,7 +530,8 @@ func (s *Store) RestoreAccount(ctx context.Context, a Actor, req *financev1.Rest
 	return out, err
 }
 
-// DeleteAccount deletes an account that never had an entry, a transaction or a debt; anything else is archived.
+// DeleteAccount deletes an account with nothing on it but its opening balance, which goes with it; any other account is
+// archived instead.
 func (s *Store) DeleteAccount(ctx context.Context, a Actor, req *financev1.DeleteAccountRequest) (*financev1.DeleteAccountResponse, error) {
 	err := s.tx(ctx, func(tx pgx.Tx) error {
 		r, err := loadAccount(ctx, tx, a, req.GetAccountId(), true)
@@ -441,15 +541,16 @@ func (s *Store) DeleteAccount(ctx context.Context, a Actor, req *financev1.Delet
 		if !r.CanManage {
 			return apperrorDenied("you cannot delete this account")
 		}
-		var used bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM finance_ledger_entries WHERE account_id = $1::uuid)
-			OR EXISTS (SELECT 1 FROM finance_transactions WHERE account_id = $1::uuid OR from_account_id = $1::uuid OR to_account_id = $1::uuid OR fee_account_id = $1::uuid)
-			OR EXISTS (SELECT 1 FROM finance_debts WHERE account_id = $1::uuid)
-			OR EXISTS (SELECT 1 FROM finance_debt_payments WHERE account_id = $1::uuid)`, r.ID).Scan(&used); err != nil {
+		if unused, err := accountUnused(ctx, tx, r.ID); err != nil {
+			return err
+		} else if !unused {
+			return precondition(ReasonAccountInUse, "the account has history: archive it instead")
+		}
+		if err := dropOpening(ctx, tx, r.ID); err != nil {
 			return err
 		}
-		if used {
-			return precondition(ReasonAccountInUse, "the account has history: archive it instead")
+		if _, err := tx.Exec(ctx, `DELETE FROM finance_user_usage WHERE workspace_id = $1 AND kind = 'account' AND subject_id = $2::uuid`, a.WorkspaceID, r.ID); err != nil {
+			return err
 		}
 		_, err = tx.Exec(ctx, `DELETE FROM finance_accounts WHERE id = $1::uuid`, r.ID)
 		return err
@@ -458,6 +559,14 @@ func (s *Store) DeleteAccount(ctx context.Context, a Actor, req *financev1.Delet
 		return nil, err
 	}
 	return &financev1.DeleteAccountResponse{}, nil
+}
+
+// accountHasPlans reports whether a plan stands on the account: as its card or as the account its merchant charges.
+func accountHasPlans(ctx context.Context, tx pgx.Tx, id string, activeOnly bool) (bool, error) {
+	var has bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM finance_installment_plans WHERE (account_id = $1::uuid OR charge_account_id = $1::uuid
+		OR fee_transaction_id IN (SELECT id FROM finance_transactions WHERE account_id = $1::uuid)) AND ($2 = false OR status = 'active'))`, id, activeOnly).Scan(&has)
+	return has, err
 }
 
 // GetAccountSummary returns the income, expense, net, transfers and adjustments of an account in a month. Transfers are
