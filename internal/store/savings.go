@@ -26,10 +26,15 @@ import (
 const (
 	ReasonOverAvailable  = "exceeds_available"
 	ReasonOverAllocation = "exceeds_allocation"
+	// ReasonUsed: the goal is used. ReasonHasSavingsUse: a goal gave money to the expense, transfer or payment, so its amount and its
+	// account stay as they are.
+	ReasonUsed          = "goal_used"
+	ReasonHasSavingsUse = "has_savings_use"
 )
 
-// allocSQL is the signed amount of a savings entry: a contribution adds to the allocation, a withdrawal releases it.
-const allocSQL = `CASE WHEN x.kind = 'contribution' THEN x.amount_minor ELSE -x.amount_minor END`
+// allocSQL is the signed amount of a savings entry: a contribution adds to the allocation, a withdrawal releases it; a
+// use releases it too (an expense, a transfer or a debt payment took the money), an unuse gives it back (that was voided).
+const allocSQL = `CASE WHEN x.kind IN ('contribution', 'unuse') THEN x.amount_minor ELSE -x.amount_minor END`
 
 // ---- arithmetic (amounts are int64 minor units: a product of two of them can overflow an int64) ----
 
@@ -208,6 +213,9 @@ func goalProto(r goalRow, allocs []allocation, pos map[string]acctPosition, gran
 	if r.CompletedAt != nil {
 		g.CompletedAt = timestamppb.New(*r.CompletedAt)
 	}
+	if r.UsedAt != nil {
+		g.UsedAt = timestamppb.New(*r.UsedAt)
+	}
 	for _, al := range allocs {
 		g.AllocatedMinor += al.Amount
 		p := pos[al.AccountID]
@@ -222,6 +230,8 @@ func goalProto(r goalRow, allocs []allocation, pos map[string]acctPosition, gran
 	switch {
 	case r.Archived:
 		g.Status = financev1.SavingsStatus_SAVINGS_STATUS_ARCHIVED
+	case r.UsedAt != nil:
+		g.Status = financev1.SavingsStatus_SAVINGS_STATUS_USED
 	case r.CompletedAt != nil:
 		g.Status = financev1.SavingsStatus_SAVINGS_STATUS_COMPLETED
 	default:
@@ -237,7 +247,7 @@ func visibleGoals(ctx context.Context, q querier, a Actor, includeArchived bool,
 	if !includeArchived {
 		sql += ` AND g.archived_at IS NULL`
 	}
-	rows, err := q.Query(ctx, sql+` ORDER BY g.archived_at IS NOT NULL, g.completed_at IS NOT NULL, g.target_date NULLS LAST, g.created_at, g.id`,
+	rows, err := q.Query(ctx, sql+` ORDER BY g.archived_at IS NOT NULL, g.used_at IS NOT NULL, g.completed_at IS NOT NULL, g.target_date NULLS LAST, g.created_at, g.id`,
 		a.WorkspaceID, a.UserID, a.Manager(), onlyID)
 	if err != nil {
 		return nil, err
@@ -267,6 +277,9 @@ func (s *Store) goalsOf(ctx context.Context, q querier, a Actor, includeArchived
 
 // ListSavingsGoals lists the goals the caller can see.
 func (s *Store) ListSavingsGoals(ctx context.Context, a Actor, req *financev1.ListSavingsGoalsRequest) (*financev1.ListSavingsGoalsResponse, error) {
+	if req.GetGroup() != financev1.SavingsGroup_SAVINGS_GROUP_UNSPECIFIED {
+		return s.listGoalsGroup(ctx, a, req)
+	}
 	goals, err := s.goalsOf(ctx, s.pool, a, req.GetIncludeArchived() != 0)
 	if err != nil {
 		return nil, err
@@ -671,6 +684,9 @@ func (s *Store) applySavingsMove(ctx context.Context, a Actor, key, rpc string, 
 			if g.Archived {
 				return nil, precondition(ReasonArchived, "the goal is archived")
 			}
+			if g.UsedAt != nil {
+				return nil, precondition(ReasonUsed, "the goal is used: reopen it to set money aside again")
+			}
 			accts, err := lockWritable(ctx, tx, a, m.AccountID)
 			if err != nil {
 				return nil, err
@@ -762,13 +778,18 @@ func scanSavingsEntries(rows pgx.Rows) ([]*financev1.SavingsEntry, error) {
 		var masked bool
 		var kind string
 		var date, created time.Time
-		if err := rows.Scan(&e.Id, &e.GoalId, &e.AccountId, &masked, &kind, &e.AmountMinor, &e.Currency, &date, &e.Note, &e.CreatedBy, &created); err != nil {
+		if err := rows.Scan(&e.Id, &e.GoalId, &e.AccountId, &masked, &kind, &e.AmountMinor, &e.Currency, &date, &e.Note, &e.CreatedBy, &created, &e.TransactionId, &e.DebtPaymentId, &e.Closing); err != nil {
 			return nil, err
 		}
 		e.AccountMasked = masked
 		e.Kind = financev1.SavingsEntryKind_SAVINGS_ENTRY_KIND_CONTRIBUTION
-		if kind == "withdrawal" {
+		switch kind {
+		case "withdrawal":
 			e.Kind = financev1.SavingsEntryKind_SAVINGS_ENTRY_KIND_WITHDRAWAL
+		case "use":
+			e.Kind = financev1.SavingsEntryKind_SAVINGS_ENTRY_KIND_USE
+		case "unuse":
+			e.Kind = financev1.SavingsEntryKind_SAVINGS_ENTRY_KIND_UNUSE
 		}
 		e.OccurredOn = formatDate(date)
 		e.CreatedAt = timestamppb.New(created)
@@ -781,7 +802,7 @@ func scanSavingsEntries(rows pgx.Rows) ([]*financev1.SavingsEntry, error) {
 // account_masked: the caller cannot see the account (the id is still given: whoever writes the goal releases through it).
 func entrySQL() string {
 	return `SELECT x.id::text, x.goal_id::text, x.account_id::text, NOT ` + canViewSQL("ac") + `, x.kind, x.amount_minor, x.currency, x.occurred_on, x.note,
-	x.created_by::text, x.created_at FROM finance_savings_entries x JOIN finance_savings_goals g ON g.id = x.goal_id
+	x.created_by::text, x.created_at, COALESCE(x.transaction_id::text, ''), COALESCE(x.debt_payment_id::text, ''), x.closing FROM finance_savings_entries x JOIN finance_savings_goals g ON g.id = x.goal_id
 	JOIN finance_accounts ac ON ac.id = x.account_id WHERE x.workspace_id = $1 AND ` + goalCanViewSQL("g")
 }
 
@@ -896,9 +917,12 @@ func (s *Store) GetSavingsReport(ctx context.Context, a Actor, req *financev1.Ge
 			return nil, wrapDB(err)
 		}
 		p := rep.Months[idx[m]]
-		if kind == "contribution" {
+		switch kind {
+		case "contribution":
 			p.ContributedMinor += v
-		} else {
+		case "unuse":
+			p.WithdrawnMinor -= v // a voided use takes back what it took out
+		default:
 			p.WithdrawnMinor += v
 		}
 	}

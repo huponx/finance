@@ -37,7 +37,7 @@ func (s *Store) SavingsReminders(ctx context.Context, now time.Time) ([]SavingsR
 	rows, err := s.pool.Query(ctx, `SELECT `+goalCols+`, g.workspace_id::text, COALESCE(st.timezone, $1),
 		COALESCE((SELECT sum(`+allocSQL+`) FROM finance_savings_entries x WHERE x.goal_id = g.id), 0)::bigint
 		FROM finance_savings_goals g LEFT JOIN finance_settings st ON st.workspace_id = g.workspace_id
-		WHERE g.archived_at IS NULL AND COALESCE(st.notify_savings, true) ORDER BY g.workspace_id, g.id`, DefaultTimezone)
+		WHERE g.archived_at IS NULL AND g.used_at IS NULL AND COALESCE(st.notify_savings, true) ORDER BY g.workspace_id, g.id`, DefaultTimezone)
 	if err != nil {
 		return nil, wrapDB(err)
 	}
@@ -48,7 +48,7 @@ func (s *Store) SavingsReminders(ctx context.Context, now time.Time) ([]SavingsR
 		var ws, tz string
 		var held int64
 		if err := rows.Scan(&g.ID, &g.Name, &g.Note, &g.Currency, &g.Target, &g.Monthly, &g.ReminderDay, &g.Start, &g.TargetDate, &g.Visibility,
-			&g.OwnerID, &g.CompletedAt, &g.Archived, &g.Version, &ws, &tz, &held); err != nil {
+			&g.OwnerID, &g.CompletedAt, &g.UsedAt, &g.ArchivedAt, &g.Version, &ws, &tz, &held); err != nil {
 			return nil, wrapDB(err)
 		}
 		if held >= g.Target {

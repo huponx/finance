@@ -26,7 +26,11 @@ func (s *Store) GetSettings(ctx context.Context, a Actor, _ *financev1.GetSettin
 	if err != nil {
 		return nil, err
 	}
-	return &financev1.GetSettingsResponse{Settings: &financev1.Settings{Currency: c, Notifications: n, Timezone: tz}}, nil
+	cn, err := s.Country(ctx, a.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	return &financev1.GetSettingsResponse{Settings: &financev1.Settings{Currency: c, Notifications: n, Timezone: tz, Country: cn}}, nil
 }
 
 // UpdateSettings changes the default currency and the time zone (empty: unchanged) and the notification switches (absent: unchanged) of
@@ -42,6 +46,11 @@ func (s *Store) UpdateSettings(ctx context.Context, a Actor, req *financev1.Upda
 	}
 	if req.GetTimezone() != "" {
 		if err := s.SetTimezone(ctx, a.WorkspaceID, req.GetTimezone()); err != nil {
+			return nil, err
+		}
+	}
+	if req.GetCountry() != "" {
+		if err := s.SetCountry(ctx, a.WorkspaceID, req.GetCountry()); err != nil {
 			return nil, err
 		}
 	}
@@ -68,8 +77,9 @@ func (s *Store) GetQuickAdd(ctx context.Context, a Actor, _ *financev1.GetQuickA
 	}
 	out := &financev1.GetQuickAddResponse{Currency: cur}
 	rows, err := s.pool.Query(ctx, `SELECT `+catCols+` FROM finance_categories c
-		LEFT JOIN finance_user_usage u ON u.workspace_id = c.workspace_id AND u.user_id = $2 AND u.kind = 'category' AND u.subject_id = c.id
-		WHERE c.workspace_id = $1 AND c.archived_at IS NULL
+		LEFT JOIN finance_user_usage u ON u.workspace_id = $1 AND u.user_id = $2 AND u.kind = 'category' AND u.subject_id = c.id
+		WHERE `+visibleSQL+` AND c.archived_at IS NULL
+		AND NOT EXISTS (SELECT 1 FROM finance_workspace_hidden_categories h WHERE h.category_id = c.id AND h.workspace_id = $1)
 		ORDER BY u.last_used_at DESC NULLS LAST, u.use_count DESC NULLS LAST, lower(c.name), c.id`, a.WorkspaceID, a.UserID)
 	if err != nil {
 		return nil, wrapDB(err)
@@ -577,6 +587,18 @@ func (s *Store) Reconcile(ctx context.Context, workspaceID string) ([]string, er
 			AND p.status <> CASE WHEN pl.status IN ('cancelled', 'settled') AND p.paid_minor + p.waived_minor < p.amount_due_minor THEN 'cancelled'
 				WHEN p.paid_minor + p.waived_minor >= p.amount_due_minor THEN CASE WHEN p.waived_minor > 0 THEN 'waived' ELSE 'paid' END
 				WHEN p.paid_minor > 0 THEN 'partially_paid' WHEN p.charged_on IS NOT NULL THEN 'charged' ELSE 'planned' END`},
+		// categories: no copy of a system category inside a workspace, every use points at a category the workspace may use
+		{"workspace copy of a system category", `SELECT c.id::text FROM finance_categories c WHERE ($1 = '' OR c.workspace_id::text = $1) AND c.workspace_id IS NOT NULL AND c.system_key IS NOT NULL`},
+		{"split of a category of another workspace", `SELECT sp.id::text FROM finance_transaction_splits sp JOIN finance_categories c ON c.id = sp.category_id
+			WHERE ($1 = '' OR sp.workspace_id::text = $1) AND c.workspace_id IS NOT NULL AND c.workspace_id <> sp.workspace_id`},
+		{"budget rule of a category of another workspace", `SELECT r.id::text FROM finance_budget_rules r JOIN finance_categories c ON c.id = r.category_id
+			WHERE ($1 = '' OR r.workspace_id::text = $1) AND c.workspace_id IS NOT NULL AND c.workspace_id <> r.workspace_id`},
+		{"debt payment points at a category that is not usable", `SELECT p.id::text FROM finance_debt_payments p
+			WHERE ($1 = '' OR p.workspace_id::text = $1) AND (
+			(p.interest_category_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM finance_categories c WHERE c.id = p.interest_category_id AND (c.workspace_id IS NULL OR c.workspace_id = p.workspace_id)))
+			OR (p.fee_category_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM finance_categories c WHERE c.id = p.fee_category_id AND (c.workspace_id IS NULL OR c.workspace_id = p.workspace_id))))`},
+		{"names of a workspace on a category of its own", `SELECT n.category_id::text FROM finance_category_names n JOIN finance_categories c ON c.id = n.category_id
+			WHERE ($1 = '' OR n.workspace_id::text = $1) AND n.workspace_id IS NOT NULL AND c.workspace_id IS NOT NULL`},
 		{"installment plan sums", invariantSQL + ` AND ($1 = '' OR pl.workspace_id::text = $1)`},
 		{"historical installment period has payments or entries", `SELECT p.id::text FROM finance_installment_periods p WHERE ($1 = '' OR p.workspace_id::text = $1) AND p.historical
 			AND (EXISTS (SELECT 1 FROM finance_installment_payments x WHERE x.period_id = p.id) OR p.charge_transaction_id IS NOT NULL OR p.accrual_transaction_id IS NOT NULL)`},
@@ -602,6 +624,11 @@ func (s *Store) Reconcile(ctx context.Context, workspaceID string) ([]string, er
 			WHERE ($1 = '' OR x.workspace_id::text = $1) AND (x.currency <> g.currency OR x.currency <> a.currency)`},
 		{"savings on a non-asset account", `SELECT x.id::text FROM finance_savings_entries x JOIN finance_accounts a ON a.id = x.account_id
 			WHERE ($1 = '' OR x.workspace_id::text = $1) AND a.class <> 'asset'`},
+		{"savings use over its source", `SELECT x.transaction_id::text FROM finance_savings_entries x JOIN finance_transactions t ON t.id = x.transaction_id
+			WHERE ($1 = '' OR x.workspace_id::text = $1) GROUP BY x.transaction_id, t.amount_minor HAVING sum(` + usedSQL + `) > t.amount_minor OR sum(` + usedSQL + `) < 0`},
+		{"savings use over its payment", `SELECT x.debt_payment_id::text FROM finance_savings_entries x JOIN finance_debt_payments p ON p.id = x.debt_payment_id
+			WHERE ($1 = '' OR x.workspace_id::text = $1) GROUP BY x.debt_payment_id, p.principal_minor, p.interest_minor, p.fee_minor
+			HAVING sum(` + usedSQL + `) > p.principal_minor + p.interest_minor + p.fee_minor OR sum(` + usedSQL + `) < 0`},
 		{"archived goal holds an allocation", `SELECT g.id::text FROM finance_savings_goals g WHERE ($1 = '' OR g.workspace_id::text = $1) AND g.archived_at IS NOT NULL
 			AND COALESCE((SELECT sum(` + allocSQL + `) FROM finance_savings_entries x WHERE x.goal_id = g.id), 0) <> 0`},
 	}

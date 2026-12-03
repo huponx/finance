@@ -16,6 +16,7 @@ import (
 
 	"github.com/huponx/finance/internal/ledger"
 	"github.com/huponx/gocommon/apperror"
+	"github.com/huponx/gocommon/calendarclient"
 	"github.com/huponx/gocommon/workspaceclient"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -34,12 +35,14 @@ const (
 
 // Reasons a client may want to recognize.
 const (
-	ReasonStale             = "stale_version"
-	ReasonKeyReused         = "idempotency_key_reused"
-	ReasonUndoExpired       = "undo_expired"
-	ReasonNameTaken         = "name_taken"
-	ReasonAccountInUse      = "account_in_use"
-	ReasonCategoryInUse     = "category_in_use"
+	ReasonStale         = "stale_version"
+	ReasonKeyReused     = "idempotency_key_reused"
+	ReasonUndoExpired   = "undo_expired"
+	ReasonNameTaken     = "name_taken"
+	ReasonAccountInUse  = "account_in_use"
+	ReasonCategoryInUse = "category_in_use"
+	// ReasonSystemCategory: what a workspace cannot do to a system category (shared by every workspace).
+	ReasonSystemCategory    = "system_category"
 	ReasonBalanceNotZero    = "balance_not_zero"
 	ReasonOverBudget        = "allocation_exceeds_budget"
 	ReasonRefundTooLarge    = "refund_exceeds_purchase"
@@ -76,6 +79,8 @@ func (a Actor) Family() bool { return a.Kind == workspaceclient.Family }
 type Store struct {
 	pool *pgxpool.Pool
 	now  func() time.Time
+	// calendar gives the days off of a country (installments that move to a working day); nil: weekends only
+	calendar calendarclient.Source
 }
 
 // New connects and pings.
@@ -276,19 +281,14 @@ const (
 	CatFeesReceived     = "fees_received"
 )
 
-// EnsureWorkspace creates the settings and the default categories of a workspace on its first use. Safe under
-// concurrency: every insert is ON CONFLICT DO NOTHING, so concurrent first requests create each default once.
+// EnsureWorkspace creates the settings of a workspace on its first use. Safe under concurrency: the insert is ON CONFLICT
+// DO NOTHING. The categories every workspace starts with are the shared system categories (V71): no copy is made.
 func (s *Store) EnsureWorkspace(ctx context.Context, workspaceID string) error {
 	return s.tx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `INSERT INTO finance_settings (workspace_id) VALUES ($1) ON CONFLICT DO NOTHING`, workspaceID); err != nil {
 			return err
 		}
-		for _, c := range systemCategories {
-			if _, err := tx.Exec(ctx, `INSERT INTO finance_categories (workspace_id, kind, name, system_key) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
-				workspaceID, c.Kind, c.Name, c.Key); err != nil {
-				return err
-			}
-		}
+		// the system categories are shared by every workspace: there is nothing to copy
 		return nil
 	})
 }

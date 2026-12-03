@@ -81,9 +81,9 @@ func openingSQL(a string) string {
 		AND e.entry_type = 'opening_balance' LIMIT 1), 0)::bigint`, a)
 }
 
-// savingsAllocatedSQL is what the savings goals hold on the account: contributions - withdrawals.
+// savingsAllocatedSQL is what the savings goals hold on the account: contributions - withdrawals - uses (see allocSQL).
 func savingsAllocatedSQL(a string) string {
-	return fmt.Sprintf(`COALESCE((SELECT sum(CASE WHEN x.kind = 'contribution' THEN x.amount_minor ELSE -x.amount_minor END)
+	return fmt.Sprintf(`COALESCE((SELECT sum(`+allocSQL+`)
 		FROM finance_savings_entries x WHERE x.account_id = %s.id), 0)::bigint`, a)
 }
 

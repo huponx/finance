@@ -78,7 +78,7 @@ func (s *Store) CurrentBudgetFigures(ctx context.Context, a Actor) ([]BudgetFigu
 		return nil, err
 	}
 	names := map[string]string{}
-	rows, err := s.pool.Query(ctx, `SELECT id::text, name FROM finance_categories WHERE workspace_id = $1 AND kind = 'expense'`, a.WorkspaceID)
+	rows, err := s.pool.Query(ctx, `SELECT c.id::text, c.name FROM finance_categories c WHERE `+visibleSQL+` AND c.kind = 'expense'`, a.WorkspaceID)
 	if err != nil {
 		return nil, wrapDB(err)
 	}

@@ -35,10 +35,17 @@ type Finance struct {
 	// The workspace service tells who belongs to a workspace. Finance calls it on behalf of the user: it exchanges the
 	// token of the request for one for the audience WorkspaceAudience (RFC 8693; the exchange policy finance ->
 	// workspace is needed) and calls WorkspaceAddr (gRPC). It is required: nobody may enter a workspace unchecked.
-	WorkspaceAddr     string        `env:"FINANCE_WORKSPACE_ADDR,required"`
-	WorkspaceInsecure bool          `env:"FINANCE_WORKSPACE_INSECURE" envDefault:"true"`
-	WorkspaceAudience string        `env:"FINANCE_WORKSPACE_AUDIENCE" envDefault:"workspace"`
-	MembershipTTL     time.Duration `env:"FINANCE_MEMBERSHIP_TTL" envDefault:"10s"`
+	WorkspaceAddr     string `env:"FINANCE_WORKSPACE_ADDR,required"`
+	WorkspaceInsecure bool   `env:"FINANCE_WORKSPACE_INSECURE" envDefault:"true"`
+	WorkspaceAudience string `env:"FINANCE_WORKSPACE_AUDIENCE" envDefault:"workspace"`
+
+	// CalendarAddr is the calendar service (the days off of a country), called on behalf of the user like workspace
+	// (the exchange policy finance -> calendar is needed). Optional: without it an installment plan that moves its
+	// dates to a working day knows only Saturday and Sunday, and says so.
+	CalendarAddr     string        `env:"FINANCE_CALENDAR_ADDR"`
+	CalendarInsecure bool          `env:"FINANCE_CALENDAR_INSECURE" envDefault:"true"`
+	CalendarAudience string        `env:"FINANCE_CALENDAR_AUDIENCE" envDefault:"calendar"`
+	MembershipTTL    time.Duration `env:"FINANCE_MEMBERSHIP_TTL" envDefault:"10s"`
 
 	// IdentityAddr is where the permissions of this service are registered (permissions.proto), as the service itself
 	// (a client with the role service_registrar). The token exchange client below is also what calls workspace.

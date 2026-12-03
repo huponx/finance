@@ -348,6 +348,9 @@ func scanTxs(ctx context.Context, q querier, rows pgx.Rows) ([]*financev1.Transa
 		t.DebtCounterparty = counterparties[it.r.PaymentID]
 		out = append(out, t)
 	}
+	if err := attachSources(ctx, q, out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -362,6 +365,9 @@ func (s *Store) getTx(ctx context.Context, q querier, a Actor, id string) (*fina
 	}
 	if len(list) == 0 {
 		return nil, notFound("transaction")
+	}
+	if err := s.attachTxUses(ctx, q, a, list); err != nil {
+		return nil, err
 	}
 	return list[0], nil
 }
@@ -459,6 +465,9 @@ func (s *Store) ListTransactions(ctx context.Context, a Actor, req *financev1.Li
 	if err != nil {
 		return nil, wrapDB(err)
 	}
+	if err := s.attachTxUses(ctx, s.pool, a, list); err != nil {
+		return nil, wrapDB(err)
+	}
 	out := &financev1.ListTransactionsResponse{}
 	if len(list) > size {
 		list = list[:size]
@@ -554,8 +563,25 @@ func (s *Store) CreateTransaction(ctx context.Context, a Actor, req *financev1.C
 	if err != nil {
 		return nil, err
 	}
+	if su := req.GetSavingsUse(); su != nil && (typ != "expense" || status != statusPosted) {
+		return nil, invalid("only an expense that is not planned uses the money of a goal")
+	}
+	if err := validSource(req.GetSource()); err != nil {
+		return nil, err
+	}
+	if req.GetSource() != nil && (status != statusPosted || req.GetSavingsUse() != nil) {
+		return nil, invalid("a transaction with a source is posted and uses no savings goal")
+	}
 	hash := hashReq(req, func(r *financev1.CreateTransactionRequest) { r.IdempotencyKey = "" })
 	res, replayed, err := s.Idempotent(ctx, a, req.GetIdempotencyKey(), "CreateTransaction", hash, func(tx pgx.Tx) (Result, error) {
+		// a goal is locked before any account, like every savings write
+		var goal goalRow
+		if su := req.GetSavingsUse(); su != nil {
+			var err error
+			if goal, err = s.lockGoalFor(ctx, tx, a, su); err != nil {
+				return nil, err
+			}
+		}
 		acc, err := loadAccount(ctx, tx, a, req.GetAccountId(), true)
 		if err != nil {
 			return nil, err
@@ -587,6 +613,9 @@ func (s *Store) CreateTransaction(ctx context.Context, a Actor, req *financev1.C
 		if err := insertSplits(ctx, tx, a.WorkspaceID, id, typ, splits); err != nil {
 			return nil, err
 		}
+		if err := insertSource(ctx, tx, a.WorkspaceID, id, a.UserID, req.GetSource()); err != nil {
+			return nil, err
+		}
 		if status == statusPlanned {
 			// planned: no ledger entries until it is completed
 			return Result{"transaction": id}, nil
@@ -597,6 +626,11 @@ func (s *Store) CreateTransaction(ctx context.Context, a Actor, req *financev1.C
 		}
 		if err := s.recordUsage(ctx, tx, a, payer, []string{acc.ID}, splits); err != nil {
 			return nil, err
+		}
+		if su := req.GetSavingsUse(); su != nil {
+			if err := s.applyUseInput(ctx, tx, a, goal, su, txSource(id)); err != nil {
+				return nil, err
+			}
 		}
 		return Result{"transaction": id}, nil
 	})
@@ -708,6 +742,11 @@ func (s *Store) UpdateTransaction(ctx context.Context, a Actor, req *financev1.U
 		if newAccount == "" {
 			newAccount = r.AccountID
 		}
+		if newAccount != r.AccountID || req.GetAmountMinor() != r.Amount {
+			if err := guardUsesTx(ctx, tx, txSource(r.ID)); err != nil {
+				return err
+			}
+		}
 		accts, err := lockWritable(ctx, tx, a, r.AccountID, newAccount)
 		if err != nil {
 			return err
@@ -730,6 +769,9 @@ func (s *Store) UpdateTransaction(ctx context.Context, a Actor, req *financev1.U
 		money := !r.planned() && (newAccount != r.AccountID || req.GetAmountMinor() != r.Amount || !date.Equal(r.Date))
 		if money {
 			if err := guardInstallmentTx(ctx, tx, r, 0, ""); err != nil {
+				return err
+			}
+			if err := guardSourceTx(ctx, tx, r.ID); err != nil {
 				return err
 			}
 		}
@@ -853,6 +895,12 @@ func (s *Store) voidTx(ctx context.Context, a Actor, id string, wantTransfer boo
 		if _, err := tx.Exec(ctx, `UPDATE finance_transactions SET voided_at = now(), version = version + 1, updated_at = now() WHERE id = $1::uuid`, r.ID); err != nil {
 			return err
 		}
+		if err := markSource(ctx, tx, a.WorkspaceID, r.ID, a.UserID, false); err != nil {
+			return err
+		}
+		if err := s.releaseUsesTx(ctx, tx, a, txSource(r.ID)); err != nil {
+			return err
+		}
 		if r.planned() {
 			return nil // no entries to reverse
 		}
@@ -905,6 +953,9 @@ func (s *Store) undoTx(ctx context.Context, a Actor, id string, wantTransfer boo
 			}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE finance_transactions SET voided_at = NULL, version = version + 1, updated_at = now() WHERE id = $1::uuid`, r.ID); err != nil {
+			return err
+		}
+		if err := markSource(ctx, tx, a.WorkspaceID, r.ID, a.UserID, true); err != nil {
 			return err
 		}
 		if r.planned() {
@@ -1002,6 +1053,9 @@ func (s *Store) CreateRefund(ctx context.Context, a Actor, req *financev1.Create
 		}
 		if orig.Type != "expense" || orig.VoidedAt != nil || orig.planned() {
 			return nil, precondition("not_refundable", "only a posted expense that is not voided can be refunded")
+		}
+		if err := guardSourceTx(ctx, tx, orig.ID); err != nil {
+			return nil, err
 		}
 		target := req.GetAccountId()
 		if target == "" {
@@ -1104,8 +1158,18 @@ func (s *Store) CreateTransfer(ctx context.Context, a Actor, req *financev1.Crea
 	if err != nil {
 		return nil, err
 	}
+	if req.GetSavingsUse() != nil && status != statusPosted {
+		return nil, invalid("only a transfer that is not planned uses the money of a goal")
+	}
 	hash := hashReq(req, func(r *financev1.CreateTransferRequest) { r.IdempotencyKey = "" })
 	res, replayed, err := s.Idempotent(ctx, a, req.GetIdempotencyKey(), "CreateTransfer", hash, func(tx pgx.Tx) (Result, error) {
+		var goal goalRow
+		if su := req.GetSavingsUse(); su != nil {
+			var err error
+			if goal, err = s.lockGoalFor(ctx, tx, a, su); err != nil {
+				return nil, err
+			}
+		}
 		feeAcct := req.GetFee().GetAccountId()
 		if feeAcct == "" {
 			feeAcct = req.GetFromAccountId()
@@ -1156,7 +1220,15 @@ func (s *Store) CreateTransfer(ctx context.Context, a Actor, req *financev1.Crea
 		if err := postTxEntries(ctx, tx, a, row, accts); err != nil {
 			return nil, err
 		}
-		return Result{"transaction": id}, s.recordUsage(ctx, tx, a, payer, []string{from.ID, to.ID}, fee)
+		if err := s.recordUsage(ctx, tx, a, payer, []string{from.ID, to.ID}, fee); err != nil {
+			return nil, err
+		}
+		if su := req.GetSavingsUse(); su != nil {
+			if err := s.applyUseInput(ctx, tx, a, goal, su, txSource(id)); err != nil {
+				return nil, err
+			}
+		}
+		return Result{"transaction": id}, nil
 	})
 	if err != nil {
 		return nil, err
@@ -1240,6 +1312,11 @@ func (s *Store) UpdateTransfer(ctx context.Context, a Actor, req *financev1.Upda
 		}
 		if err := guardInstallmentTx(ctx, tx, r, req.GetAmountMinor(), to.ID); err != nil {
 			return err
+		}
+		if from.ID != r.FromID || req.GetAmountMinor() != r.Amount {
+			if err := guardUsesTx(ctx, tx, txSource(r.ID)); err != nil {
+				return err
+			}
 		}
 		money := !r.planned() && (from.ID != r.FromID || to.ID != r.ToID || req.GetAmountMinor() != r.Amount || !date.Equal(r.Date) ||
 			req.GetFee().GetAmountMinor() != r.Fee || newFeeAcct != r.FeeAccountID)

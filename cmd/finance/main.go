@@ -13,6 +13,7 @@ import (
 	"github.com/huponx/finance/internal/notify"
 	"github.com/huponx/finance/internal/service"
 	"github.com/huponx/finance/internal/store"
+	"github.com/huponx/gocommon/calendarclient"
 	"github.com/huponx/gocommon/config"
 	"github.com/huponx/gocommon/grpcclient"
 	"github.com/huponx/gocommon/grpcserver"
@@ -94,6 +95,18 @@ func main() {
 	}
 	defer wsConn.Close()
 	members := workspaceclient.New(wsConn, workspaceclient.WithTTL(cfg.MembershipTTL))
+	if cfg.CalendarAddr != "" {
+		calConn, err := grpcclient.Dial(ctx, cfg.CalendarAddr, append(clientTLS(cfg, cfg.CalendarInsecure),
+			grpcclient.WithLogger(log), grpcclient.WithMetrics(rpc), grpcclient.WithInsecure(cfg.CalendarInsecure),
+			grpcclient.WithTokenExchange(exch, cfg.CalendarAudience))...)
+		if err != nil {
+			log.Fatal("calendar client", zap.Error(err))
+		}
+		defer calConn.Close()
+		st.SetCalendar(calendarclient.New(calConn))
+	} else {
+		log.Warn("FINANCE_CALENDAR_ADDR is not set: installments that move to a working day know only Saturday and Sunday")
+	}
 
 	grpcOpts := []grpcserver.Option{
 		grpcserver.WithLogger(log),
@@ -166,6 +179,11 @@ func main() {
 					log.Warn("purge idempotency keys", zap.Error(err))
 				} else if n > 0 {
 					log.Info("purged idempotency keys", zap.Int64("deleted", n))
+				}
+				if n, err := st.PurgeTransactionEvents(ctx); err != nil {
+					log.Warn("purge transaction events", zap.Error(err))
+				} else if n > 0 {
+					log.Info("purged transaction events", zap.Int64("deleted", n))
 				}
 				if n, err := st.PurgeNotificationLog(ctx); err != nil {
 					log.Warn("purge notification log", zap.Error(err))
