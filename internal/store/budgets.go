@@ -344,8 +344,8 @@ func (s *Store) ListBudgets(ctx context.Context, a Actor, req *financev1.ListBud
 		return nil, err
 	}
 	rules, by := mb.Rules, mb.Spent
-	rows, err := s.pool.Query(ctx, `SELECT c.id::text, c.archived_at IS NOT NULL FROM finance_categories c
-		WHERE c.workspace_id = $1 AND c.kind = 'expense' ORDER BY lower(c.name), c.id`, a.WorkspaceID)
+	rows, err := s.pool.Query(ctx, `SELECT c.id::text, (c.archived_at IS NOT NULL OR EXISTS (SELECT 1 FROM finance_workspace_hidden_categories h WHERE h.category_id = c.id AND h.workspace_id = $1))
+		FROM finance_categories c WHERE `+visibleSQL+` AND c.kind = 'expense' ORDER BY lower(c.name), c.id`, a.WorkspaceID)
 	if err != nil {
 		return nil, wrapDB(err)
 	}

@@ -45,14 +45,14 @@ type goalRow struct {
 	ReminderDay                                   int
 	Start                                         time.Time
 	TargetDate                                    *time.Time
-	CompletedAt                                   *time.Time
+	CompletedAt, UsedAt, ArchivedAt               *time.Time
 	Archived                                      bool
 	Version                                       int64
 	OwnerActive, CanView, CanWrite, CanManage     bool
 }
 
 const goalCols = `g.id::text, g.name, g.note, g.currency, g.target_minor, COALESCE(g.monthly_minor, 0), COALESCE(g.reminder_day, 0)::int,
-	g.start_date, g.target_date, g.visibility, COALESCE(g.owner_user_id::text, ''), g.completed_at, g.archived_at IS NOT NULL, g.version`
+	g.start_date, g.target_date, g.visibility, COALESCE(g.owner_user_id::text, ''), g.completed_at, g.used_at, g.archived_at, g.version`
 
 func goalAccessCols() string {
 	return ownerActiveSQL("g") + `, ` + goalCanViewSQL("g") + `, ` + goalCanWriteSQL("g") + `, ` + goalCanManageSQL("g")
@@ -61,7 +61,8 @@ func goalAccessCols() string {
 func scanGoal(row pgx.Row) (goalRow, error) {
 	var r goalRow
 	err := row.Scan(&r.ID, &r.Name, &r.Note, &r.Currency, &r.Target, &r.Monthly, &r.ReminderDay, &r.Start, &r.TargetDate, &r.Visibility,
-		&r.OwnerID, &r.CompletedAt, &r.Archived, &r.Version, &r.OwnerActive, &r.CanView, &r.CanWrite, &r.CanManage)
+		&r.OwnerID, &r.CompletedAt, &r.UsedAt, &r.ArchivedAt, &r.Version, &r.OwnerActive, &r.CanView, &r.CanWrite, &r.CanManage)
+	r.Archived = r.ArchivedAt != nil
 	return r, err
 }
 

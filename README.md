@@ -95,8 +95,15 @@ flow, a budget or the net worth (a test compares the ledger and the dashboard be
 transfer.
 
 - **Allocation**: a goal holds *claims* on money that already sits in asset accounts. `finance_savings_entries` is an immutable log
-  (`contribution` | `withdrawal`, a correction is an opposite entry); the allocation of a goal on an account is `sum(contribution) - sum(withdrawal)`,
+  (`contribution` | `withdrawal` | `use` | `unuse`, a correction is an opposite entry); the allocation of a goal on an account is `sum(contribution + unuse) - sum(withdrawal + use)`,
   never negative (checked under lock and by `Reconcile`, together with the currency of the entry and "asset accounts only").
+- **Use**: when an expense, a transfer (from its source account) or a payment of a debt I owe takes the money of a goal, the goal is told with a `use`
+  entry linked to it (`transaction_id` | `debt_payment_id`; `unuse` gives it back when that is voided). It is part of the same write
+  (`savings_use` on the create calls, goal locked before any account) or comes later (`UseSavings`); nothing is posted to the ledger. It is limited by what the
+  goal holds on that account and by what the expense, transfer or payment cost (less what other goals gave); planned ones and debts I am owed are refused;
+  the amount and the account of what a goal paid for cannot be changed (void it). A goal is **used** (`used_at`, status `USED`) only when the person says so
+  (`MarkSavingsGoalUsed`: the rest goes back with a `closing` withdrawal, or stays); `ReopenSavingsGoal` takes it back (its history stays); voiding what it paid for takes it back too. The
+  history is never erased: allocate +20, use -19, unused -1.
 - **Available**: `available = balance - allocated`, where `allocated` is what **all** the goals hold on the account (`Account.allocated_minor` /
   `available_minor`; the total only, no goal names, so every viewer can compute what is free). A **new** allocation cannot exceed it
   (`exceeds_available`); `AddSavingsContribution` locks the goal, then the account (id order, as the ledger writes) and reads the balance and the
@@ -302,3 +309,19 @@ make run
 
 The tests create their own users and workspaces and delete what they made. The CI workflows in `.github/` are inert until
 this folder is a repository of its own.
+
+## System categories and installments on working days
+
+- **System categories are shared** (V71, V72): the default categories are rows without a workspace (`workspace_id IS NULL`,
+  `system_key` set) that every workspace uses; nothing is copied into a workspace. A workspace can hide one
+  (`finance_workspace_hidden_categories`) and name it per language (`finance_category_names` with a `workspace_id`); name, icon,
+  colour and kind are the administrator's (`PutSystemCategory`, permission `finance:system:write`, admin app page Money).
+  A protected one (transfer fee, loan interest/fee, interest/fees received) cannot be hidden, merged or retired. The splits keep
+  a plain foreign key plus a trigger: the category belongs to the workspace of the transaction or is shared, and has its kind.
+  V72 moved the old copies: untouched copies became the shared rows everywhere they were used (amounts per category do not
+  change); a copy that was renamed or restyled stayed as an ordinary category of its workspace and the shared one is hidden there.
+- **Installments on working days** (V69): a plan has `next_business_day` (default off, editable: the periods that are not
+  paid, charged or historical are recomputed). The days off come from the calendar service (`FINANCE_CALENDAR_ADDR`, called on
+  behalf of the user; without it only Saturday and Sunday count) for the country of the workspace (`finance_settings.country`,
+  guessed from the time zone and the currency until chosen). The nominal date is always `first_due_on` + n months, so a shifted
+  date never moves the next ones. An answer from a calendar without entries for a year of the schedule sets `calendar_incomplete`.
