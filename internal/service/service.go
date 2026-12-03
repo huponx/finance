@@ -188,6 +188,24 @@ func (s *Service) ListCategories(ctx context.Context, req *financev1.ListCategor
 	return withWorkspace(ctx, s, req, s.st.ListCategories)
 }
 
+// The system categories belong to no workspace: an administrator (finance:system:write, checked by the rule of the RPC) keeps
+// them, so there is no membership to check.
+func (s *Service) ListSystemCategories(ctx context.Context, req *financev1.ListSystemCategoriesRequest) (*financev1.ListSystemCategoriesResponse, error) {
+	return s.st.ListSystemCategories(ctx, req)
+}
+
+func (s *Service) PutSystemCategory(ctx context.Context, req *financev1.PutSystemCategoryRequest) (*financev1.PutSystemCategoryResponse, error) {
+	return s.st.PutSystemCategory(ctx, req)
+}
+
+func (s *Service) ArchiveSystemCategory(ctx context.Context, req *financev1.ArchiveSystemCategoryRequest) (*financev1.ArchiveSystemCategoryResponse, error) {
+	return s.st.ArchiveSystemCategory(ctx, req)
+}
+
+func (s *Service) RestoreSystemCategory(ctx context.Context, req *financev1.RestoreSystemCategoryRequest) (*financev1.RestoreSystemCategoryResponse, error) {
+	return s.st.RestoreSystemCategory(ctx, req)
+}
+
 func (s *Service) ListTransactions(ctx context.Context, req *financev1.ListTransactionsRequest) (*financev1.ListTransactionsResponse, error) {
 	return withWorkspace(ctx, s, req, s.st.ListTransactions)
 }
@@ -313,6 +331,9 @@ func (s *Service) CreateTransaction(ctx context.Context, req *financev1.CreateTr
 	})
 	if err == nil {
 		s.activity(ctx, actor, resp.GetTransaction(), resp.GetReplayed())
+		if req.GetSavingsUse() != nil {
+			s.publish(ctx, req.GetWorkspaceId(), EntitySavings) // the goal gave money to it
+		}
 	}
 	return resp, err
 }
@@ -322,7 +343,21 @@ func (s *Service) UpdateTransaction(ctx context.Context, req *financev1.UpdateTr
 }
 
 func (s *Service) DeleteTransaction(ctx context.Context, req *financev1.DeleteTransactionRequest) (*financev1.DeleteTransactionResponse, error) {
-	return withWorkspaceWrite(ctx, s, req, EntityLedger, s.st.DeleteTransaction)
+	resp, err := withWorkspaceWrite(ctx, s, req, EntityLedger, s.st.DeleteTransaction)
+	if err == nil {
+		s.publish(ctx, req.GetWorkspaceId(), EntitySavings) // a goal that gave money to it gets it back
+	}
+	return resp, err
+}
+
+// ListTransactionEvents and ListTransactionsBySource are for the services that keep a record of the transactions that
+// have a source: they run as a service role, outside any workspace, and see only those transactions.
+func (s *Service) ListTransactionEvents(ctx context.Context, req *financev1.ListTransactionEventsRequest) (*financev1.ListTransactionEventsResponse, error) {
+	return s.st.ListTransactionEvents(ctx, req)
+}
+
+func (s *Service) ListTransactionsBySource(ctx context.Context, req *financev1.ListTransactionsBySourceRequest) (*financev1.ListTransactionsBySourceResponse, error) {
+	return s.st.ListTransactionsBySource(ctx, req)
 }
 
 func (s *Service) UndoDeleteTransaction(ctx context.Context, req *financev1.UndoDeleteTransactionRequest) (*financev1.UndoDeleteTransactionResponse, error) {
@@ -353,6 +388,9 @@ func (s *Service) CreateTransfer(ctx context.Context, req *financev1.CreateTrans
 	})
 	if err == nil {
 		s.activity(ctx, actor, resp.GetTransaction(), resp.GetReplayed())
+		if req.GetSavingsUse() != nil {
+			s.publish(ctx, req.GetWorkspaceId(), EntitySavings)
+		}
 	}
 	return resp, err
 }
@@ -362,7 +400,11 @@ func (s *Service) UpdateTransfer(ctx context.Context, req *financev1.UpdateTrans
 }
 
 func (s *Service) DeleteTransfer(ctx context.Context, req *financev1.DeleteTransferRequest) (*financev1.DeleteTransferResponse, error) {
-	return withWorkspaceWrite(ctx, s, req, EntityLedger, s.st.DeleteTransfer)
+	resp, err := withWorkspaceWrite(ctx, s, req, EntityLedger, s.st.DeleteTransfer)
+	if err == nil {
+		s.publish(ctx, req.GetWorkspaceId(), EntitySavings) // a goal that gave money to it gets it back
+	}
+	return resp, err
 }
 
 func (s *Service) UndoDeleteTransfer(ctx context.Context, req *financev1.UndoDeleteTransferRequest) (*financev1.UndoDeleteTransferResponse, error) {
@@ -398,11 +440,19 @@ func (s *Service) UndoVoidDebt(ctx context.Context, req *financev1.UndoVoidDebtR
 }
 
 func (s *Service) RecordDebtPayment(ctx context.Context, req *financev1.RecordDebtPaymentRequest) (*financev1.RecordDebtPaymentResponse, error) {
-	return withWorkspaceWrite(ctx, s, req, EntityDebts, s.st.RecordDebtPayment)
+	resp, err := withWorkspaceWrite(ctx, s, req, EntityDebts, s.st.RecordDebtPayment)
+	if err == nil && req.GetSavingsUse() != nil {
+		s.publish(ctx, req.GetWorkspaceId(), EntitySavings)
+	}
+	return resp, err
 }
 
 func (s *Service) VoidDebtPayment(ctx context.Context, req *financev1.VoidDebtPaymentRequest) (*financev1.VoidDebtPaymentResponse, error) {
-	return withWorkspaceWrite(ctx, s, req, EntityDebts, s.st.VoidDebtPayment)
+	resp, err := withWorkspaceWrite(ctx, s, req, EntityDebts, s.st.VoidDebtPayment)
+	if err == nil {
+		s.publish(ctx, req.GetWorkspaceId(), EntitySavings) // a goal that gave money to it gets it back
+	}
+	return resp, err
 }
 
 func (s *Service) UndoVoidDebtPayment(ctx context.Context, req *financev1.UndoVoidDebtPaymentRequest) (*financev1.UndoVoidDebtPaymentResponse, error) {
@@ -514,6 +564,22 @@ func (s *Service) AddSavingsContribution(ctx context.Context, req *financev1.Add
 		s.completed(ctx, actor, resp.GetGoal(), resp.GetReplayed())
 	}
 	return resp, err
+}
+
+func (s *Service) UseSavings(ctx context.Context, req *financev1.UseSavingsRequest) (*financev1.UseSavingsResponse, error) {
+	resp, err := withWorkspaceWrite(ctx, s, req, EntitySavings, s.st.UseSavings)
+	if err == nil {
+		s.publish(ctx, req.GetWorkspaceId(), EntityLedger) // the expense, transfer or payment shows the goal now
+	}
+	return resp, err
+}
+
+func (s *Service) MarkSavingsGoalUsed(ctx context.Context, req *financev1.MarkSavingsGoalUsedRequest) (*financev1.MarkSavingsGoalUsedResponse, error) {
+	return withWorkspaceWrite(ctx, s, req, EntitySavings, s.st.MarkSavingsGoalUsed)
+}
+
+func (s *Service) ReopenSavingsGoal(ctx context.Context, req *financev1.ReopenSavingsGoalRequest) (*financev1.ReopenSavingsGoalResponse, error) {
+	return withWorkspaceWrite(ctx, s, req, EntitySavings, s.st.ReopenSavingsGoal)
 }
 
 func (s *Service) WithdrawSavings(ctx context.Context, req *financev1.WithdrawSavingsRequest) (*financev1.WithdrawSavingsResponse, error) {

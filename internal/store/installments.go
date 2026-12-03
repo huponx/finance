@@ -40,19 +40,19 @@ type planRow struct {
 	Principal, InterestTotal, Fee, Version, OpeningRemaining                                    int64
 	InterestBps, Count, PaidCountImport                                                         int
 	FirstDue, CreatedAt                                                                         time.Time
-	Imported                                                                                    bool
+	Imported, NextBusinessDay                                                                   bool
 }
 
 const planCols = `pl.id::text, pl.account_id::text, COALESCE(pl.charge_account_id::text, ''), pl.plan_type, COALESCE(pl.collection_method, ''), pl.name,
 	pl.currency, pl.fee_kind, pl.fee_treatment, COALESCE(pl.original_transaction_id::text, ''), COALESCE(pl.fee_transaction_id::text, ''), pl.status, pl.note,
 	pl.created_by::text, pl.principal_minor, pl.interest_total_minor, pl.fee_minor, pl.version, COALESCE(pl.opening_remaining_minor, 0),
-	COALESCE(pl.interest_bps, 0), pl.installment_count, COALESCE(pl.paid_count_at_import, 0), pl.first_due_on, pl.created_at, pl.imported`
+	COALESCE(pl.interest_bps, 0), pl.installment_count, COALESCE(pl.paid_count_at_import, 0), pl.first_due_on, pl.created_at, pl.imported, pl.next_business_day`
 
 func scanPlan(row pgx.Row) (planRow, error) {
 	var p planRow
 	err := row.Scan(&p.ID, &p.AccountID, &p.ChargeAccountID, &p.PlanType, &p.Collection, &p.Name, &p.Currency, &p.FeeKind, &p.FeeTreatment,
 		&p.OriginalTx, &p.FeeTx, &p.Status, &p.Note, &p.CreatedBy, &p.Principal, &p.InterestTotal, &p.Fee, &p.Version, &p.OpeningRemaining,
-		&p.InterestBps, &p.Count, &p.PaidCountImport, &p.FirstDue, &p.CreatedAt, &p.Imported)
+		&p.InterestBps, &p.Count, &p.PaidCountImport, &p.FirstDue, &p.CreatedAt, &p.Imported, &p.NextBusinessDay)
 	return p, err
 }
 
@@ -374,7 +374,7 @@ func planProto(p planRow, periods []periodRow, allocs []allocRow, st *settlement
 		Name: p.Name, Currency: p.Currency, PrincipalMinor: p.Principal, InterestTotalMinor: p.InterestTotal, InterestBps: int32(p.InterestBps), FeeMinor: p.Fee,
 		FeeTreatment: treatmentEnum(p.FeeTreatment), InstallmentCount: int32(p.Count), FirstDueOn: formatDate(p.FirstDue), OriginalTransactionId: p.OriginalTx,
 		FeeTransactionId: p.FeeTx, Imported: p.Imported, OpeningRemainingMinor: p.OpeningRemaining, PaidCountAtImport: int32(p.PaidCountImport),
-		Status: planStatusEnum(p.Status), Note: p.Note, Version: p.Version, Settlement: settlementProto(st),
+		Status: planStatusEnum(p.Status), Note: p.Note, Version: p.Version, Settlement: settlementProto(st), NextBusinessDay: p.NextBusinessDay,
 	}
 	if p.FeeKind == "merchant" {
 		out.FeeKind = financev1.InstallmentFeeKind_INSTALLMENT_FEE_KIND_MERCHANT
@@ -736,6 +736,14 @@ func (s *Store) CreateInstallmentPlan(ctx context.Context, a Actor, req *finance
 	if err != nil {
 		return nil, err
 	}
+	// the calendar is asked before the transaction opens: a call to another service must not hold a row lock
+	var shift func(time.Time) time.Time
+	incomplete := false
+	if req.GetNextBusinessDay() {
+		if shift, incomplete, err = s.dueShift(ctx, a.WorkspaceID, firstDue, count); err != nil {
+			return nil, err
+		}
+	}
 	treatment := treatmentName(req.GetFeeTreatment())
 	if treatment == "" {
 		treatment = feeIncluded
@@ -843,15 +851,15 @@ func (s *Store) CreateInstallmentPlan(ctx context.Context, a Actor, req *finance
 		var planID string
 		if err := tx.QueryRow(ctx, `INSERT INTO finance_installment_plans (workspace_id, account_id, charge_account_id, plan_type, collection_method, name, currency,
 			principal_minor, interest_total_minor, interest_bps, fee_minor, fee_kind, fee_treatment, installment_count, first_due_on, original_transaction_id,
-			imported, opening_remaining_minor, paid_count_at_import, note, created_by)
-			VALUES ($1, $2::uuid, NULLIF($3, '')::uuid, $4, NULLIF($5, ''), $6, $7, $8, $9, NULLIF($10, 0), $11, $12, $13, $14, $15, $16::uuid, $17, $18, $19, $20, $21::uuid)
+			imported, opening_remaining_minor, paid_count_at_import, note, created_by, next_business_day)
+			VALUES ($1, $2::uuid, NULLIF($3, '')::uuid, $4, NULLIF($5, ''), $6, $7, $8, $9, NULLIF($10, 0), $11, $12, $13, $14, $15, $16::uuid, $17, $18, $19, $20, $21::uuid, $22)
 			RETURNING id::text`, a.WorkspaceID, card.ID, req.GetChargeAccountId(), planType, coll, name, card.Currency, req.GetPrincipalMinor(),
 			req.GetInterestTotalMinor(), req.GetInterestBps(), req.GetFeeMinor(), feeKind, treatment, count, firstDue, originalTx, req.GetImported(),
-			remainingOpening, paidAtImport, note, a.UserID).Scan(&planID); err != nil {
+			remainingOpening, paidAtImport, note, a.UserID, req.GetNextBusinessDay()).Scan(&planID); err != nil {
 			return nil, err
 		}
 		sched := buildSchedule(scheduleInput{Count: count, FirstDue: firstDue, Principal: req.GetPrincipalMinor(), Interest: req.GetInterestTotalMinor(),
-			Fee: req.GetFeeMinor(), Imported: req.GetImported(), PaidCount: int(req.GetPaidCount()), Remaining: req.GetRemainingPrincipalMinor()})
+			Fee: req.GetFeeMinor(), Imported: req.GetImported(), PaidCount: int(req.GetPaidCount()), Remaining: req.GetRemainingPrincipalMinor(), Shift: shift})
 		for _, p := range sched {
 			var direct int64
 			if p.Historical {
@@ -929,7 +937,7 @@ func (s *Store) CreateInstallmentPlan(ctx context.Context, a Actor, req *finance
 	var out *financev1.CreateInstallmentPlanResponse
 	err = s.tx(ctx, func(tx pgx.Tx) error {
 		p, err := s.planViewAs(ctx, tx, a, res["plan"])
-		out = &financev1.CreateInstallmentPlanResponse{Plan: p, Replayed: replayed}
+		out = &financev1.CreateInstallmentPlanResponse{Plan: p, Replayed: replayed, CalendarIncomplete: incomplete}
 		return err
 	})
 	return out, err
@@ -946,6 +954,19 @@ func (s *Store) UpdateInstallmentPlan(ctx context.Context, a Actor, req *finance
 		return nil, err
 	}
 	var out *financev1.UpdateInstallmentPlanResponse
+	incomplete := false
+	// the calendar is asked before the transaction opens, for the whole plan: a call to another service must not hold a
+	// row lock. The plan is read once outside the lock only to know where its dates start; it is read again under the lock.
+	var shift func(time.Time) time.Time
+	if req.NextBusinessDay != nil && req.GetNextBusinessDay() {
+		first, err := s.planFirstDue(ctx, a, req.GetPlanId())
+		if err != nil {
+			return nil, err
+		}
+		if shift, incomplete, err = s.dueShift(ctx, a.WorkspaceID, first.due, first.count); err != nil {
+			return nil, err
+		}
+	}
 	err = s.tx(ctx, func(tx pgx.Tx) error {
 		p, err := loadPlan(ctx, tx, a, req.GetPlanId(), true)
 		if err != nil {
@@ -957,14 +978,85 @@ func (s *Store) UpdateInstallmentPlan(ctx context.Context, a Actor, req *finance
 		if _, err := lockWritable(ctx, tx, a, p.AccountID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE finance_installment_plans SET name = $2, note = $3, version = version + 1 WHERE id = $1::uuid`, p.ID, name, note); err != nil {
+		next := p.NextBusinessDay
+		if req.NextBusinessDay != nil {
+			next = req.GetNextBusinessDay()
+		}
+		if _, err := tx.Exec(ctx, `UPDATE finance_installment_plans SET name = $2, note = $3, next_business_day = $4, version = version + 1 WHERE id = $1::uuid`, p.ID, name, note, next); err != nil {
 			return err
 		}
+		if next != p.NextBusinessDay {
+			if !next {
+				shift = nil
+			}
+			if err := reshiftPeriods(ctx, tx, p, shift); err != nil {
+				return err
+			}
+			if err := checkPlanInvariants(ctx, tx, p.ID); err != nil {
+				return err
+			}
+		}
 		v, err := s.planViewAs(ctx, tx, a, p.ID)
-		out = &financev1.UpdateInstallmentPlanResponse{Plan: v}
+		out = &financev1.UpdateInstallmentPlanResponse{Plan: v, CalendarIncomplete: incomplete}
 		return err
 	})
 	return out, err
+}
+
+// planFirstDue reads where the due dates of a plan start (the first period that is not historical) and how many periods
+// it has, for the calendar range of an update.
+func (s *Store) planFirstDue(ctx context.Context, a Actor, planID string) (struct {
+	due   time.Time
+	count int
+}, error) {
+	var out struct {
+		due   time.Time
+		count int
+	}
+	err := s.pool.QueryRow(ctx, `SELECT first_due_on, installment_count FROM finance_installment_plans WHERE workspace_id = $1 AND id::text = $2`, a.WorkspaceID, planID).Scan(&out.due, &out.count)
+	return out, notFoundOr(err, "installment plan")
+}
+
+// reshiftPeriods sets the due date of the periods that are still untouched (not historical, nothing paid or charged, still
+// planned) to the nominal date, moved to a working day when shift is not nil. A date that changes is notified again.
+func reshiftPeriods(ctx context.Context, tx pgx.Tx, p planRow, shift func(time.Time) time.Time) error {
+	k := 0
+	if p.Imported {
+		k = p.PaidCountImport
+	}
+	rows, err := tx.Query(ctx, `SELECT id::text, seq, due_on FROM finance_installment_periods
+		WHERE plan_id = $1::uuid AND NOT historical AND status = 'planned' AND paid_minor = 0 AND direct_paid_minor = 0 AND waived_minor = 0
+		AND charge_transaction_id IS NULL AND accrual_transaction_id IS NULL ORDER BY seq`, p.ID)
+	if err != nil {
+		return err
+	}
+	type change struct {
+		id  string
+		due time.Time
+	}
+	var changes []change
+	for rows.Next() {
+		var id string
+		var seq int
+		var due time.Time
+		if err := rows.Scan(&id, &seq, &due); err != nil {
+			rows.Close()
+			return err
+		}
+		if want := periodDue(p.FirstDue, seq, k, shift); !want.Equal(due) {
+			changes = append(changes, change{id, want})
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, c := range changes {
+		if _, err := tx.Exec(ctx, `UPDATE finance_installment_periods SET due_on = $2, due_notified_at = NULL, overdue_notified_at = NULL WHERE id = $1::uuid`, c.id, c.due); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CancelInstallmentPlan cancels a plan: its open periods are cancelled and the purchase is released. Nothing is deleted or

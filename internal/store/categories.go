@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/huponx/gocommon/apperror"
 	financev1 "github.com/huponx/protogen/go/finance/v1"
 	"github.com/jackc/pgx/v5"
 )
@@ -31,13 +32,25 @@ func kindEnum(k string) financev1.CategoryKind {
 	return financev1.CategoryKind_CATEGORY_KIND_UNSPECIFIED
 }
 
-const catCols = `c.id::text, c.kind, c.name, c.icon, c.colour, c.archived_at IS NOT NULL, c.version, COALESCE(c.system_key, ''),
-	COALESCE((SELECT jsonb_object_agg(n.locale, n.name) FROM finance_category_names n WHERE n.category_id = c.id), '{}'::jsonb)`
+// catCols are the columns of a category as a workspace sees it; $1 is the workspace. A system category is shared (no workspace):
+// it counts as archived when an administrator retired it or this workspace hid it, `names` are the names this workspace gave it
+// and `system_names` the names of the administrator. A category of the workspace has its own names and no system names.
+const catCols = `c.id::text, c.kind, c.name, c.icon, c.colour,
+	(c.archived_at IS NOT NULL OR EXISTS (SELECT 1 FROM finance_workspace_hidden_categories h WHERE h.category_id = c.id AND h.workspace_id = $1)),
+	c.version, COALESCE(c.system_key, ''),
+	COALESCE((SELECT jsonb_object_agg(n.locale, n.name) FROM finance_category_names n
+		WHERE n.category_id = c.id AND n.workspace_id IS NOT DISTINCT FROM (CASE WHEN c.workspace_id IS NULL THEN $1::uuid END)), '{}'::jsonb),
+	COALESCE((SELECT jsonb_object_agg(n.locale, n.name) FROM finance_category_names n
+		WHERE n.category_id = c.id AND n.workspace_id IS NULL AND c.workspace_id IS NULL), '{}'::jsonb),
+	c.protected`
+
+// visibleSQL is what a workspace sees ($1): its own categories and the system ones.
+const visibleSQL = `(c.workspace_id = $1 OR c.workspace_id IS NULL)`
 
 func scanCategory(row pgx.Row) (*financev1.Category, error) {
 	var c financev1.Category
 	var kind string
-	if err := row.Scan(&c.Id, &kind, &c.Name, &c.Icon, &c.Colour, &c.Archived, &c.Version, &c.SystemKey, &c.Names); err != nil {
+	if err := row.Scan(&c.Id, &kind, &c.Name, &c.Icon, &c.Colour, &c.Archived, &c.Version, &c.SystemKey, &c.Names, &c.SystemNames, &c.Protected); err != nil {
 		return nil, err
 	}
 	c.Kind = kindEnum(kind)
@@ -45,9 +58,9 @@ func scanCategory(row pgx.Row) (*financev1.Category, error) {
 }
 
 func loadCategory(ctx context.Context, tx pgx.Tx, workspaceID, id string, lock bool) (*financev1.Category, error) {
-	q := `SELECT ` + catCols + ` FROM finance_categories c WHERE c.workspace_id = $1 AND c.id::text = $2`
+	q := `SELECT ` + catCols + ` FROM finance_categories c WHERE ` + visibleSQL + ` AND c.id::text = $2`
 	if lock {
-		q += ` FOR UPDATE`
+		q += ` FOR UPDATE OF c`
 	}
 	c, err := scanCategory(tx.QueryRow(ctx, q, workspaceID, id))
 	if err != nil {
@@ -65,9 +78,9 @@ func requireManager(a Actor, what string) error {
 
 // ListCategories lists the categories; archived ones on request.
 func (s *Store) ListCategories(ctx context.Context, a Actor, req *financev1.ListCategoriesRequest) (*financev1.ListCategoriesResponse, error) {
-	q := `SELECT ` + catCols + ` FROM finance_categories c WHERE c.workspace_id = $1`
+	q := `SELECT ` + catCols + ` FROM finance_categories c WHERE ` + visibleSQL
 	if req.GetIncludeArchived() == 0 {
-		q += ` AND c.archived_at IS NULL`
+		q += ` AND c.archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM finance_workspace_hidden_categories h WHERE h.category_id = c.id AND h.workspace_id = $1)`
 	}
 	q += ` ORDER BY c.kind DESC, lower(c.name), c.id`
 	rows, err := s.pool.Query(ctx, q, a.WorkspaceID)
@@ -117,11 +130,27 @@ func writeNames(ctx context.Context, tx pgx.Tx, id string, names map[string]stri
 		locales = append(locales, l)
 		values = append(values, n)
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM finance_category_names WHERE category_id = $1::uuid AND NOT (locale = ANY($2))`, id, locales); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM finance_category_names WHERE category_id = $1::uuid AND workspace_id IS NULL AND NOT (locale = ANY($2))`, id, locales); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO finance_category_names (category_id, locale, name) SELECT $1::uuid, l, n FROM unnest($2::text[], $3::text[]) AS t (l, n)
-		ON CONFLICT (category_id, locale) DO UPDATE SET name = EXCLUDED.name`, id, locales, values)
+		ON CONFLICT (category_id, locale) WHERE workspace_id IS NULL DO UPDATE SET name = EXCLUDED.name`, id, locales, values)
+	return err
+}
+
+// writeWorkspaceNames replaces the names per language that a workspace gave a system category.
+func writeWorkspaceNames(ctx context.Context, tx pgx.Tx, workspaceID, id string, names map[string]string) error {
+	locales := make([]string, 0, len(names))
+	values := make([]string, 0, len(names))
+	for l, n := range names {
+		locales = append(locales, l)
+		values = append(values, n)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM finance_category_names WHERE category_id = $1::uuid AND workspace_id = $2 AND NOT (locale = ANY($3))`, id, workspaceID, locales); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO finance_category_names (category_id, locale, name, workspace_id) SELECT $1::uuid, l, n, $4 FROM unnest($2::text[], $3::text[]) AS t (l, n)
+		ON CONFLICT (category_id, locale, workspace_id) WHERE workspace_id IS NOT NULL DO UPDATE SET name = EXCLUDED.name`, id, locales, values, workspaceID)
 	return err
 }
 
@@ -167,6 +196,14 @@ func (s *Store) CreateCategory(ctx context.Context, a Actor, req *financev1.Crea
 	}
 	var out *financev1.CreateCategoryResponse
 	err = s.tx(ctx, func(tx pgx.Tx) error {
+		// the unique index of the workspace does not see the system categories: a name is taken by them too
+		var taken bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM finance_categories WHERE workspace_id IS NULL AND kind = $1 AND lower(name) = lower($2))`, kind, name).Scan(&taken); err != nil {
+			return err
+		}
+		if taken {
+			return apperror.AlreadyExists("a system category has that name").WithReason(ReasonNameTaken)
+		}
 		var id string
 		if err := tx.QueryRow(ctx, `INSERT INTO finance_categories (workspace_id, kind, name, icon, colour) VALUES ($1, $2, $3, $4, $5) RETURNING id::text`,
 			a.WorkspaceID, kind, name, req.GetIcon(), req.GetColour()).Scan(&id); err != nil {
@@ -209,6 +246,18 @@ func (s *Store) UpdateCategory(ctx context.Context, a Actor, req *financev1.Upda
 		if c.Version != req.GetExpectedVersion() {
 			return stale(c.Version)
 		}
+		if c.SystemKey != "" {
+			// a system category is shared: the workspace can only name it per language
+			if name != c.Name || req.GetIcon() != c.Icon || req.GetColour() != c.Colour {
+				return precondition(ReasonSystemCategory, "only an administrator changes a system category; a workspace can give it names per language")
+			}
+			if err := writeWorkspaceNames(ctx, tx, a.WorkspaceID, c.Id, names); err != nil {
+				return err
+			}
+			got, err := loadCategory(ctx, tx, a.WorkspaceID, c.Id, false)
+			out = &financev1.UpdateCategoryResponse{Category: got}
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE finance_categories SET name = $2, icon = $3, colour = $4, version = version + 1 WHERE id = $1::uuid`,
 			c.Id, name, req.GetIcon(), req.GetColour()); err != nil {
 			return err
@@ -245,7 +294,15 @@ func (s *Store) ArchiveCategory(ctx context.Context, a Actor, req *financev1.Arc
 		if err := endRules(ctx, tx, a.WorkspaceID, c.Id, s.currentMonth()); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE finance_categories SET archived_at = now(), version = version + 1 WHERE id = $1::uuid`, c.Id); err != nil {
+		if c.SystemKey != "" {
+			// a system category is shared: this workspace hides it, nobody else is affected
+			if err := requireHideable(ctx, tx, c.Id); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO finance_workspace_hidden_categories (workspace_id, category_id) VALUES ($1, $2::uuid) ON CONFLICT DO NOTHING`, a.WorkspaceID, c.Id); err != nil {
+				return err
+			}
+		} else if _, err := tx.Exec(ctx, `UPDATE finance_categories SET archived_at = now(), version = version + 1 WHERE id = $1::uuid`, c.Id); err != nil {
 			return err
 		}
 		got, err := loadCategory(ctx, tx, a.WorkspaceID, c.Id, false)
@@ -270,7 +327,18 @@ func (s *Store) RestoreCategory(ctx context.Context, a Actor, req *financev1.Res
 			out = &financev1.RestoreCategoryResponse{Category: c, AlreadyApplied: true}
 			return nil
 		}
-		if _, err := tx.Exec(ctx, `UPDATE finance_categories SET archived_at = NULL, version = version + 1 WHERE id = $1::uuid`, c.Id); err != nil {
+		if c.SystemKey != "" {
+			var retired bool
+			if err := tx.QueryRow(ctx, `SELECT archived_at IS NOT NULL FROM finance_categories WHERE id = $1::uuid`, c.Id).Scan(&retired); err != nil {
+				return err
+			}
+			if retired {
+				return precondition(ReasonSystemCategory, "an administrator retired this category: it cannot be brought back here")
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM finance_workspace_hidden_categories WHERE workspace_id = $1 AND category_id = $2::uuid`, a.WorkspaceID, c.Id); err != nil {
+				return err
+			}
+		} else if _, err := tx.Exec(ctx, `UPDATE finance_categories SET archived_at = NULL, version = version + 1 WHERE id = $1::uuid`, c.Id); err != nil {
 			return err
 		}
 		got, err := loadCategory(ctx, tx, a.WorkspaceID, c.Id, false)
@@ -289,6 +357,9 @@ func (s *Store) DeleteCategory(ctx context.Context, a Actor, req *financev1.Dele
 		c, err := loadCategory(ctx, tx, a.WorkspaceID, req.GetCategoryId(), true)
 		if err != nil {
 			return err
+		}
+		if c.SystemKey != "" {
+			return precondition(ReasonSystemCategory, "a system category is shared by every workspace: hide it instead")
 		}
 		var used bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM finance_transaction_splits WHERE category_id = $1::uuid)
@@ -333,21 +404,32 @@ func (s *Store) ReassignCategory(ctx context.Context, a Actor, req *financev1.Re
 		if into.Archived {
 			return precondition(ReasonArchived, "the target category is archived")
 		}
+		// a system category is shared: only the splits of this workspace move, and the category is hidden here afterwards
+		if from.SystemKey != "" {
+			if err := requireHideable(ctx, tx, from.Id); err != nil {
+				return err
+			}
+		}
 		var n int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM finance_transaction_splits WHERE category_id = $1::uuid`, from.Id).Scan(&n); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM finance_transaction_splits WHERE category_id = $1::uuid AND workspace_id = $2`, from.Id, a.WorkspaceID).Scan(&n); err != nil {
 			return err
 		}
 		moved = int32(n)
 		if _, err := tx.Exec(ctx, `UPDATE finance_transaction_splits b SET amount_minor = b.amount_minor + x.amount_minor
-			FROM finance_transaction_splits x WHERE x.category_id = $1::uuid AND b.category_id = $2::uuid AND x.transaction_id = b.transaction_id`, from.Id, into.Id); err != nil {
+			FROM finance_transaction_splits x WHERE x.category_id = $1::uuid AND b.category_id = $2::uuid AND x.transaction_id = b.transaction_id AND x.workspace_id = $3 AND b.workspace_id = $3`, from.Id, into.Id, a.WorkspaceID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM finance_transaction_splits x USING finance_transaction_splits b
-			WHERE x.category_id = $1::uuid AND b.category_id = $2::uuid AND x.transaction_id = b.transaction_id`, from.Id, into.Id); err != nil {
+			WHERE x.category_id = $1::uuid AND b.category_id = $2::uuid AND x.transaction_id = b.transaction_id AND x.workspace_id = $3 AND b.workspace_id = $3`, from.Id, into.Id, a.WorkspaceID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE finance_transaction_splits SET category_id = $2::uuid WHERE category_id = $1::uuid`, from.Id, into.Id); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE finance_transaction_splits SET category_id = $2::uuid WHERE category_id = $1::uuid AND workspace_id = $3`, from.Id, into.Id, a.WorkspaceID); err != nil {
 			return err
+		}
+		if from.SystemKey != "" {
+			if _, err := tx.Exec(ctx, `INSERT INTO finance_workspace_hidden_categories (workspace_id, category_id) VALUES ($1, $2::uuid) ON CONFLICT DO NOTHING`, a.WorkspaceID, from.Id); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -357,27 +439,24 @@ func (s *Store) ReassignCategory(ctx context.Context, a Actor, req *financev1.Re
 	return &financev1.ReassignCategoryResponse{SplitsMoved: moved}, nil
 }
 
-// categoryBySystemKey finds the category of the workspace by its system key (it survives a rename), creating the default
-// (English name, key) when the workspace never had it. A category that exists but is archived is returned as it is: the
-// caller decides.
-func categoryBySystemKey(ctx context.Context, tx pgx.Tx, workspaceID, kind, key string) (id string, archived bool, err error) {
-	for _, c := range systemCategories {
-		if c.Key != key {
-			continue
-		}
-		// A user category that took the default name (the default was deleted, then the name reused) adopts the key.
-		if _, err := tx.Exec(ctx, `UPDATE finance_categories SET system_key = $4 WHERE workspace_id = $1 AND kind = $2 AND lower(name) = lower($3) AND system_key IS NULL
-			AND NOT EXISTS (SELECT 1 FROM finance_categories WHERE workspace_id = $1 AND system_key = $4)`, workspaceID, c.Kind, c.Name, key); err != nil {
-			return "", false, err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO finance_categories (workspace_id, kind, name, system_key) SELECT $1, $2, $3, $4
-			WHERE NOT EXISTS (SELECT 1 FROM finance_categories WHERE workspace_id = $1 AND system_key = $4) ON CONFLICT DO NOTHING`,
-			workspaceID, c.Kind, c.Name, key); err != nil {
-			return "", false, err
-		}
+// requireHideable refuses a protected system category: the server finds it by its key (the fee of a transfer, the interest of
+// a loan), so no workspace can take it away.
+func requireHideable(ctx context.Context, tx pgx.Tx, id string) error {
+	var protected bool
+	if err := tx.QueryRow(ctx, `SELECT protected FROM finance_categories WHERE id = $1::uuid`, id).Scan(&protected); err != nil {
+		return err
 	}
-	err = tx.QueryRow(ctx, `SELECT id::text, archived_at IS NOT NULL FROM finance_categories WHERE workspace_id = $1 AND kind = $2 AND system_key = $3`,
-		workspaceID, kind, key).Scan(&id, &archived)
+	if protected {
+		return precondition(ReasonSystemCategory, "the server needs this system category: it cannot be hidden or merged")
+	}
+	return nil
+}
+
+// categoryBySystemKey finds the system category by its key (it survives a rename). A category the workspace hid or an
+// administrator retired is returned as it is: the caller decides.
+func categoryBySystemKey(ctx context.Context, tx pgx.Tx, workspaceID, kind, key string) (id string, archived bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT c.id::text, c.archived_at IS NOT NULL OR EXISTS (SELECT 1 FROM finance_workspace_hidden_categories h WHERE h.category_id = c.id AND h.workspace_id = $1)
+		FROM finance_categories c WHERE c.workspace_id IS NULL AND c.kind = $2 AND c.system_key = $3`, workspaceID, kind, key).Scan(&id, &archived)
 	return id, archived, err
 }
 

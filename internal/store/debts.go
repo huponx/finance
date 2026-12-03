@@ -492,6 +492,14 @@ func (s *Store) RecordDebtPayment(ctx context.Context, a Actor, req *financev1.R
 	}
 	hash := hashReq(req, func(r *financev1.RecordDebtPaymentRequest) { r.IdempotencyKey = "" })
 	res, replayed, err := s.Idempotent(ctx, a, req.GetIdempotencyKey(), "RecordDebtPayment", hash, func(tx pgx.Tx) (Result, error) {
+		// a goal is locked before any account, like every savings write
+		var goal goalRow
+		if su := req.GetSavingsUse(); su != nil {
+			var err error
+			if goal, err = s.lockGoalFor(ctx, tx, a, su); err != nil {
+				return nil, err
+			}
+		}
 		d, err := loadDebt(ctx, tx, a, req.GetDebtId(), true)
 		if err != nil {
 			return nil, err
@@ -566,6 +574,11 @@ func (s *Store) RecordDebtPayment(ctx context.Context, a Actor, req *financev1.R
 				return nil, err
 			}
 		}
+		if su := req.GetSavingsUse(); su != nil {
+			if err := s.applyUseInput(ctx, tx, a, goal, su, paymentSource(pid)); err != nil {
+				return nil, err
+			}
+		}
 		return Result{"payment": pid, "debt": d.ID}, useSubject(ctx, tx, a, "account", acc.ID)
 	})
 	if err != nil {
@@ -582,7 +595,7 @@ func (s *Store) RecordDebtPayment(ctx context.Context, a Actor, req *financev1.R
 			return err
 		}
 		out = &financev1.RecordDebtPaymentResponse{Payment: paymentProto(p), Debt: s.debtProto(d), Replayed: replayed}
-		return nil
+		return s.attachPaymentUses(ctx, tx, a, []*financev1.DebtPayment{out.Payment})
 	})
 	return out, err
 }
@@ -653,7 +666,11 @@ func (s *Store) ListDebtPayments(ctx context.Context, a Actor, req *financev1.Li
 			}
 			out.Payments = append(out.Payments, pp)
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		rows.Close()
+		return s.attachPaymentUses(ctx, tx, a, out.Payments)
 	})
 	return out, err
 }
@@ -677,6 +694,9 @@ func (s *Store) VoidDebtPayment(ctx context.Context, a Actor, req *financev1.Voi
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE finance_debt_payments SET voided_at = now(), version = version + 1 WHERE id = $1::uuid`, p.ID); err != nil {
+			return err
+		}
+		if err := s.releaseUsesTx(ctx, tx, a, paymentSource(p.ID)); err != nil {
 			return err
 		}
 		if _, err := reverseLinked(ctx, tx, a, "debt_payment_id", p.ID); err != nil {

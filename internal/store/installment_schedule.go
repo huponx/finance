@@ -23,6 +23,21 @@ type scheduleInput struct {
 	PaidCount                int
 	// Remaining is the typed remaining principal of an imported plan.
 	Remaining int64
+	// Shift moves the due date of a period that is not historical to a working day; nil keeps the nominal date.
+	Shift func(time.Time) time.Time
+}
+
+// nominalDue is the due date of period seq before any shift: first_due_on + n months, always counted from the first
+// due date so that a shifted date never moves the next ones. k is the number of historical periods.
+func nominalDue(first time.Time, seq, k int) time.Time { return addMonths(first, seq-k-1) }
+
+// periodDue is the due date of a period that is not historical.
+func periodDue(first time.Time, seq, k int, shift func(time.Time) time.Time) time.Time {
+	d := nominalDue(first, seq, k)
+	if shift != nil {
+		return shift(d)
+	}
+	return d
 }
 
 // splitEqual divides total into n parts that differ by the rounding only: every part is total/n and the last one takes
@@ -75,12 +90,13 @@ func buildSchedule(in scheduleInput) []periodSpec {
 	fee := splitEqual(in.Fee, n)
 	out := make([]periodSpec, 0, in.Count)
 	for seq := 1; seq <= in.Count; seq++ {
-		p := periodSpec{Seq: seq, Due: addMonths(in.FirstDue, seq-k-1)}
+		p := periodSpec{Seq: seq, Due: nominalDue(in.FirstDue, seq, k)}
 		if seq <= k {
 			p.Historical = true
 			p.Principal = histParts[seq-1]
 		} else {
 			i := seq - k - 1
+			p.Due = periodDue(in.FirstDue, seq, k, in.Shift)
 			p.Principal, p.Interest, p.Fee = futureParts[i], interest[i], fee[i]
 		}
 		out = append(out, p)

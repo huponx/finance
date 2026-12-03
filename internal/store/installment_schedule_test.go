@@ -1,6 +1,7 @@
 package store
 
 import (
+	"github.com/huponx/gocommon/businessday"
 	"testing"
 	"time"
 )
@@ -81,5 +82,51 @@ func TestValidateImport(t *testing.T) {
 		if err := validateImport(6, c.paid, 30_000_000, c.remaining); (err == nil) != c.ok {
 			t.Errorf("paid %d remaining %d: %v", c.paid, c.remaining, err)
 		}
+	}
+}
+
+func d(y int, m time.Month, day int) time.Time { return time.Date(y, m, day, 0, 0, 0, 0, time.UTC) }
+
+func TestBuildScheduleMovesToWorkingDays(t *testing.T) {
+	// Sat 2026-08-15 is the first due date; 2026-09-15 is a Tuesday; 2026-10-15 a Thursday that is a holiday
+	// followed by Friday 16th which is a make-up Saturday-style day off too; 2026-11-15 is a Sunday
+	cal := businessday.Calendar{Holidays: map[businessday.Day]struct{}{
+		businessday.DayOf(d(2026, 10, 15)): {}, businessday.DayOf(d(2026, 10, 16)): {},
+	}}
+	ps := buildSchedule(scheduleInput{Count: 4, FirstDue: d(2026, 8, 15), Principal: 4_000, Shift: cal.Next})
+	want := []time.Time{d(2026, 8, 17), d(2026, 9, 15), d(2026, 10, 19), d(2026, 11, 16)}
+	for i, p := range ps {
+		if !p.Due.Equal(want[i]) {
+			t.Errorf("period %d due %s, want %s", p.Seq, p.Due.Format("2006-01-02"), want[i].Format("2006-01-02"))
+		}
+	}
+}
+
+func TestBuildScheduleDoesNotDrift(t *testing.T) {
+	// the nominal date is always first + n months: a period moved to Monday 17 does not move the next ones to the 17th
+	cal := businessday.Calendar{}
+	ps := buildSchedule(scheduleInput{Count: 3, FirstDue: d(2026, 8, 15), Principal: 3_000, Shift: cal.Next})
+	if !ps[1].Due.Equal(d(2026, 9, 15)) || !ps[2].Due.Equal(d(2026, 10, 15)) {
+		t.Errorf("drift: %v %v", ps[1].Due, ps[2].Due)
+	}
+	// 15 October 2026 is a Thursday: nothing to move; 15 August is a Saturday
+	if ps[2].Due.Weekday() != time.Thursday {
+		t.Errorf("weekday %s", ps[2].Due.Weekday())
+	}
+}
+
+func TestBuildScheduleKeepsHistoricalAndOffAsIs(t *testing.T) {
+	first := d(2026, 12, 5) // a Saturday
+	shift := businessday.Calendar{}.Next
+	ps := buildSchedule(scheduleInput{Count: 6, FirstDue: first, Principal: 30_000_000, Imported: true, PaidCount: 2, Remaining: 20_000_000, Shift: shift})
+	if !ps[0].Due.Equal(d(2026, 10, 5)) || !ps[1].Due.Equal(d(2026, 11, 5)) {
+		t.Errorf("historical periods must keep their nominal dates: %v %v", ps[0].Due, ps[1].Due)
+	}
+	if !ps[2].Due.Equal(d(2026, 12, 7)) {
+		t.Errorf("first planned period (Saturday) = %v, want Monday 7 December", ps[2].Due)
+	}
+	off := buildSchedule(scheduleInput{Count: 6, FirstDue: first, Principal: 30_000_000, Imported: true, PaidCount: 2, Remaining: 20_000_000})
+	if !off[2].Due.Equal(first) {
+		t.Errorf("without a shift the date stays: %v", off[2].Due)
 	}
 }

@@ -217,11 +217,12 @@ func loadMovedSets(ctx context.Context, tx pgx.Tx, workspaceID string, ids []str
 }
 
 // planCategories finds, for every category the moved splits and payments use, the category of the target that takes
-// its place: by system key, else by kind and name (archived ones included), else a new one. With create the new ones
-// are inserted (with their icon, colour and names) and TargetID is set for all.
+// its place: a system category is shared, so it stays as it is; else one of the target by kind and name (archived ones
+// included, system categories too), else a new one. With create the new ones are inserted (with their icon, colour and
+// names) and TargetID is set for all.
 func planCategories(ctx context.Context, tx pgx.Tx, srcWS, tgtWS string, sets movedSets, create bool) ([]*moveCategory, error) {
 	rows, err := tx.Query(ctx, `SELECT c.id::text, c.kind, c.name, c.icon, c.colour, COALESCE(c.system_key, ''), c.archived_at IS NOT NULL
-		FROM finance_categories c WHERE c.workspace_id = $1 AND c.id IN (
+		FROM finance_categories c WHERE (c.workspace_id = $1 OR c.workspace_id IS NULL) AND c.id IN (
 			SELECT category_id FROM finance_transaction_splits WHERE transaction_id = ANY($2::uuid[])
 			UNION SELECT interest_category_id FROM finance_debt_payments WHERE id = ANY($3::uuid[]) AND interest_category_id IS NOT NULL
 			UNION SELECT fee_category_id FROM finance_debt_payments WHERE id = ANY($3::uuid[]) AND fee_category_id IS NOT NULL)
@@ -243,17 +244,10 @@ func planCategories(ctx context.Context, tx pgx.Tx, srcWS, tgtWS string, sets mo
 		return nil, err
 	}
 	taken := map[string]bool{} // target categories already chosen: two source categories never share one
-	// 1. system key
+	// 1. a system category is the same row in every workspace
 	for _, c := range cats {
-		if c.Key == "" {
-			continue
-		}
-		var id string
-		err := tx.QueryRow(ctx, `SELECT id::text FROM finance_categories WHERE workspace_id = $1 AND kind = $2 AND system_key = $3`, tgtWS, c.Kind, c.Key).Scan(&id)
-		if err == nil && !taken[id] {
-			c.Action, c.TargetID, taken[id] = "key", id, true
-		} else if err != nil && err != pgx.ErrNoRows {
-			return nil, err
+		if c.Key != "" {
+			c.Action, c.TargetID, taken[c.ID] = "key", c.ID, true
 		}
 	}
 	// 2. name
@@ -262,7 +256,7 @@ func planCategories(ctx context.Context, tx pgx.Tx, srcWS, tgtWS string, sets mo
 			continue
 		}
 		var id string
-		err := tx.QueryRow(ctx, `SELECT id::text FROM finance_categories WHERE workspace_id = $1 AND kind = $2 AND lower(name) = lower($3)`, tgtWS, c.Kind, c.Name).Scan(&id)
+		err := tx.QueryRow(ctx, `SELECT id::text FROM finance_categories WHERE (workspace_id = $1 OR workspace_id IS NULL) AND kind = $2 AND lower(name) = lower($3) ORDER BY workspace_id IS NULL LIMIT 1`, tgtWS, c.Kind, c.Name).Scan(&id)
 		if err == nil && !taken[id] {
 			c.Action, c.TargetID, taken[id] = "name", id, true
 		} else if err != nil && err != pgx.ErrNoRows {
@@ -281,7 +275,7 @@ func planCategories(ctx context.Context, tx pgx.Tx, srcWS, tgtWS string, sets mo
 		name := c.Name
 		for n := 2; ; n++ {
 			var exists bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM finance_categories WHERE workspace_id = $1 AND kind = $2 AND lower(name) = lower($3))`, tgtWS, c.Kind, name).Scan(&exists); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM finance_categories WHERE (workspace_id = $1 OR workspace_id IS NULL) AND kind = $2 AND lower(name) = lower($3))`, tgtWS, c.Kind, name).Scan(&exists); err != nil {
 				return nil, err
 			}
 			if !exists {
@@ -289,23 +283,13 @@ func planCategories(ctx context.Context, tx pgx.Tx, srcWS, tgtWS string, sets mo
 			}
 			name = fmt.Sprintf("%s (%d)", c.Name, n)
 		}
-		var key any
-		if c.Key != "" {
-			var has bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM finance_categories WHERE workspace_id = $1 AND system_key = $2)`, tgtWS, c.Key).Scan(&has); err != nil {
-				return nil, err
-			}
-			if !has {
-				key = c.Key
-			}
-		}
-		if err := tx.QueryRow(ctx, `INSERT INTO finance_categories (workspace_id, kind, name, icon, colour, system_key, archived_at)
-			SELECT $1, kind, $3, icon, colour, $4, archived_at FROM finance_categories WHERE id = $2::uuid RETURNING id::text`,
-			tgtWS, c.ID, name, key).Scan(&c.TargetID); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO finance_categories (workspace_id, kind, name, icon, colour, archived_at)
+			SELECT $1, kind, $3, icon, colour, archived_at FROM finance_categories WHERE id = $2::uuid RETURNING id::text`,
+			tgtWS, c.ID, name).Scan(&c.TargetID); err != nil {
 			return nil, err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO finance_category_names (category_id, locale, name)
-			SELECT $1::uuid, locale, name FROM finance_category_names WHERE category_id = $2::uuid`, c.TargetID, c.ID); err != nil {
+			SELECT $1::uuid, locale, name FROM finance_category_names WHERE category_id = $2::uuid AND workspace_id IS NULL`, c.TargetID, c.ID); err != nil {
 			return nil, err
 		}
 	}
@@ -346,7 +330,7 @@ func planMove(ctx context.Context, tx pgx.Tx, a, t Actor, requested []string) (*
 	}
 	// A savings goal claims money on the account: the goals stay in this workspace, so the account cannot leave it
 	// until every allocation is withdrawn (and its history, which the goals keep, is not a reason to move it away).
-	brows, err := tx.Query(ctx, `SELECT x.account_id::text, COALESCE(sum(CASE WHEN x.kind = 'contribution' THEN x.amount_minor ELSE -x.amount_minor END), 0)::bigint
+	brows, err := tx.Query(ctx, `SELECT x.account_id::text, COALESCE(sum(`+allocSQL+`), 0)::bigint
 		FROM finance_savings_entries x WHERE x.account_id = ANY($1::uuid[]) GROUP BY x.account_id ORDER BY 1`, p.ids)
 	if err != nil {
 		return nil, err

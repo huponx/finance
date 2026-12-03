@@ -36,7 +36,13 @@ func newEnv(t *testing.T) *tenv {
 	if url == "" {
 		t.Skip("FINANCE_TEST_POSTGRES_URL is not set")
 	}
-	pool, err := pgxpool.New(context.Background(), url)
+	// the tests run on the date of e.now: the guard of the budget rules in the database follows it (V73)
+	pcfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcfg.ConnConfig.RuntimeParams["finance.today"] = "2026-11-15"
+	pool, err := pgxpool.NewWithConfig(context.Background(), pcfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,10 +132,12 @@ func (e *tenv) ok(err error) {
 // cat returns the id of a default category by name.
 func (e *tenv) cat(ws, name string) string {
 	e.t.Helper()
-	// the defaults are created on the first call of the workspace; make sure they exist
+	// the settings are created on the first call of the workspace; make sure they exist
 	e.ok(e.st.EnsureWorkspace(context.Background(), ws))
 	var id string
-	if err := e.pool.QueryRow(context.Background(), `SELECT id::text FROM finance_categories WHERE workspace_id = $1 AND lower(name) = lower($2)`, ws, name).Scan(&id); err != nil {
+	// the system categories are shared (no workspace): a category of the workspace wins over a system one of the same name
+	if err := e.pool.QueryRow(context.Background(), `SELECT id::text FROM finance_categories WHERE (workspace_id = $1 OR workspace_id IS NULL) AND lower(name) = lower($2)
+		ORDER BY workspace_id IS NULL LIMIT 1`, ws, name).Scan(&id); err != nil {
 		e.t.Fatalf("category %s: %v", name, err)
 	}
 	return id

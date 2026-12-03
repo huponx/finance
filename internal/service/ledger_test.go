@@ -241,8 +241,10 @@ func TestSplitsAreValidated(t *testing.T) {
 	u2, ctx2 := e.user("b")
 	ws2 := e.personal(u2)
 	b2 := e.account(ctx2, ws2, "B2", bank, 0)
-	_, err := e.svc.CreateTransaction(ctx2, &financev1.CreateTransactionRequest{WorkspaceId: ws2, IdempotencyKey: key(), Type: spend, AccountId: b2.Id, AmountMinor: 100,
-		Splits: []*financev1.Split{{CategoryId: food, AmountMinor: 100}}})
+	mine, err := e.newCat(ctx, ws, "Only mine", nil)
+	e.ok(err)
+	_, err = e.svc.CreateTransaction(ctx2, &financev1.CreateTransactionRequest{WorkspaceId: ws2, IdempotencyKey: key(), Type: spend, AccountId: b2.Id, AmountMinor: 100,
+		Splits: []*financev1.Split{{CategoryId: mine.Id, AmountMinor: 100}}})
 	e.want(err, codes.InvalidArgument, "category of another workspace")
 	// 30 / 70: both categories get their part and the bars add up to the total
 	e.txn(ctx, ws, spend, b.Id, 100, "", func(r *financev1.CreateTransactionRequest) {
