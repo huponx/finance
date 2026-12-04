@@ -543,20 +543,10 @@ func (s *Store) cardBreakdown(ctx context.Context, tx pgx.Tx, a Actor, accountID
 	if card.Class != "liability" {
 		return nil
 	}
-	var inPlans, future int64
-	if err := tx.QueryRow(ctx, `SELECT
-		COALESCE(sum(CASE WHEN NOT (pl.plan_type = 'merchant' AND pl.collection_method = 'monthly_charges') AND p.status IN ('planned', 'charged', 'partially_paid') THEN p.principal_minor END), 0)::bigint,
-		COALESCE(sum(CASE WHEN pl.plan_type = 'merchant' AND pl.collection_method = 'monthly_charges' AND p.status = 'planned' THEN p.amount_due_minor END), 0)::bigint
-		FROM finance_installment_plans pl JOIN finance_installment_periods p ON p.plan_id = pl.id
-		WHERE pl.account_id = $1::uuid AND pl.status = 'active'`, card.ID).Scan(&inPlans, &future); err != nil {
-		return err
-	}
 	bal := card.balance()
-	inst := inPlans
-	if bal < 0 {
-		inst = 0
-	} else if inst > bal {
-		inst = bal
+	inst, future, err := installmentOwed(ctx, tx, card.ID, bal)
+	if err != nil {
+		return err
 	}
 	out.InstallmentOwedMinor, out.RegularOwedMinor, out.TotalOwedMinor = inst, bal-inst, bal
 	out.FutureCommittedMinor = future
@@ -564,6 +554,26 @@ func (s *Store) cardBreakdown(ctx context.Context, tx pgx.Tx, a Actor, accountID
 		out.CreditLimitMinor, out.AvailableMinor = card.CreditLimit, card.CreditLimit-bal
 	}
 	return nil
+}
+
+// installmentOwed is the part of the balance of a card that is installment principal still to pay (never more than the
+// balance), and the monthly charges of merchant plans that are committed but not yet charged.
+func installmentOwed(ctx context.Context, q querier, cardID string, bal int64) (inst, future int64, err error) {
+	var inPlans int64
+	if err := q.QueryRow(ctx, `SELECT
+		COALESCE(sum(CASE WHEN NOT (pl.plan_type = 'merchant' AND pl.collection_method = 'monthly_charges') AND p.status IN ('planned', 'charged', 'partially_paid') THEN p.principal_minor END), 0)::bigint,
+		COALESCE(sum(CASE WHEN pl.plan_type = 'merchant' AND pl.collection_method = 'monthly_charges' AND p.status = 'planned' THEN p.amount_due_minor END), 0)::bigint
+		FROM finance_installment_plans pl JOIN finance_installment_periods p ON p.plan_id = pl.id
+		WHERE pl.account_id = $1::uuid AND pl.status = 'active'`, cardID).Scan(&inPlans, &future); err != nil {
+		return 0, 0, err
+	}
+	inst = inPlans
+	if bal < 0 {
+		inst = 0
+	} else if inst > bal {
+		inst = bal
+	}
+	return inst, future, nil
 }
 
 // ---- guards used by the other writes ----

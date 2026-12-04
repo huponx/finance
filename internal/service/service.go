@@ -441,8 +441,18 @@ func (s *Service) UndoVoidDebt(ctx context.Context, req *financev1.UndoVoidDebtR
 
 func (s *Service) RecordDebtPayment(ctx context.Context, req *financev1.RecordDebtPaymentRequest) (*financev1.RecordDebtPaymentResponse, error) {
 	resp, err := withWorkspaceWrite(ctx, s, req, EntityDebts, s.st.RecordDebtPayment)
-	if err == nil && req.GetSavingsUse() != nil {
-		s.publish(ctx, req.GetWorkspaceId(), EntitySavings)
+	if err == nil {
+		// the interest and the fee are an expense and the principal moves an account: the balances, the dashboard and the
+		// reports change too
+		s.publish(ctx, req.GetWorkspaceId(), EntityLedger)
+		if req.GetSavingsUse() != nil {
+			s.publish(ctx, req.GetWorkspaceId(), EntitySavings)
+		}
+		if s.notif != nil && !resp.GetReplayed() {
+			if a, aerr := s.actor(ctx, req.GetWorkspaceId()); aerr == nil {
+				s.notif.Go(ctx, func(ctx context.Context) { s.notif.DebtPayment(ctx, a, resp.GetPayment(), resp.GetDebt()) })
+			}
+		}
 	}
 	return resp, err
 }
@@ -457,6 +467,64 @@ func (s *Service) VoidDebtPayment(ctx context.Context, req *financev1.VoidDebtPa
 
 func (s *Service) UndoVoidDebtPayment(ctx context.Context, req *financev1.UndoVoidDebtPaymentRequest) (*financev1.UndoVoidDebtPaymentResponse, error) {
 	return withWorkspaceWrite(ctx, s, req, EntityDebts, s.st.UndoVoidDebtPayment)
+}
+
+func (s *Service) ConvertDebtToLoan(ctx context.Context, req *financev1.ConvertDebtToLoanRequest) (*financev1.ConvertDebtToLoanResponse, error) {
+	return withWorkspaceWrite(ctx, s, req, EntityDebts, s.st.ConvertDebtToLoan)
+}
+
+func (s *Service) RemoveDebtLoan(ctx context.Context, req *financev1.RemoveDebtLoanRequest) (*financev1.RemoveDebtLoanResponse, error) {
+	return withWorkspaceWrite(ctx, s, req, EntityDebts, s.st.RemoveDebtLoan)
+}
+
+// SetDebtRate and DeleteDebtRate tell the other members when the rate changes what the next period costs.
+func (s *Service) SetDebtRate(ctx context.Context, req *financev1.SetDebtRateRequest) (*financev1.SetDebtRateResponse, error) {
+	before := s.nextDebtAmount(ctx, req.GetWorkspaceId(), req.GetDebtId())
+	resp, err := withWorkspaceWrite(ctx, s, req, EntityDebts, s.st.SetDebtRate)
+	if err == nil {
+		s.rateChanged(ctx, req.GetWorkspaceId(), resp.GetDebt(), req.GetEffectiveOn(), req.GetRateBps(), before)
+	}
+	return resp, err
+}
+
+func (s *Service) DeleteDebtRate(ctx context.Context, req *financev1.DeleteDebtRateRequest) (*financev1.DeleteDebtRateResponse, error) {
+	before := s.nextDebtAmount(ctx, req.GetWorkspaceId(), req.GetDebtId())
+	resp, err := withWorkspaceWrite(ctx, s, req, EntityDebts, s.st.DeleteDebtRate)
+	if err == nil {
+		s.rateChanged(ctx, req.GetWorkspaceId(), resp.GetDebt(), req.GetEffectiveOn(), resp.GetDebt().GetLoan().GetRateBps(), before)
+	}
+	return resp, err
+}
+
+func (s *Service) PreviewDebtSchedule(ctx context.Context, req *financev1.PreviewDebtScheduleRequest) (*financev1.PreviewDebtScheduleResponse, error) {
+	return withWorkspace(ctx, s, req, s.st.PreviewDebtSchedule)
+}
+
+// nextDebtAmount is what the next period of a loan costs now (0 when unknown): read before a rate change.
+func (s *Service) nextDebtAmount(ctx context.Context, workspaceID, debtID string) int64 {
+	if s.notif == nil {
+		return 0
+	}
+	a, err := s.actor(ctx, workspaceID)
+	if err != nil {
+		return 0
+	}
+	d, err := s.st.GetDebt(ctx, a, &financev1.GetDebtRequest{DebtId: debtID})
+	if err != nil {
+		return 0
+	}
+	return notify.NextAmount(d.GetDebt())
+}
+
+func (s *Service) rateChanged(ctx context.Context, workspaceID string, d *financev1.Debt, effectiveOn string, rateBP int32, before int64) {
+	if s.notif == nil {
+		return
+	}
+	a, err := s.actor(ctx, workspaceID)
+	if err != nil {
+		return
+	}
+	s.notif.Go(ctx, func(ctx context.Context) { s.notif.DebtRateChanged(ctx, a, d, effectiveOn, rateBP, before) })
 }
 
 func (s *Service) AdjustDebt(ctx context.Context, req *financev1.AdjustDebtRequest) (*financev1.AdjustDebtResponse, error) {
