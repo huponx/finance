@@ -65,6 +65,9 @@ type BudgetFigure struct {
 	CategoryID string
 	// Category is the name of the category; empty for the workspace budget.
 	Category string
+	// Names are the names of the category per language (the workspace's own over the administrator's), for the languages
+	// the category has a name in; Category is the fallback.
+	Names    map[string]string
 	Currency string
 	Budget   int64
 	Spent    int64
@@ -78,17 +81,22 @@ func (s *Store) CurrentBudgetFigures(ctx context.Context, a Actor) ([]BudgetFigu
 		return nil, err
 	}
 	names := map[string]string{}
-	rows, err := s.pool.Query(ctx, `SELECT c.id::text, c.name FROM finance_categories c WHERE `+visibleSQL+` AND c.kind = 'expense'`, a.WorkspaceID)
+	byLocale := map[string]map[string]string{}
+	rows, err := s.pool.Query(ctx, `SELECT c.id::text, c.name, COALESCE((SELECT jsonb_object_agg(x.locale, x.name) FROM (
+			SELECT DISTINCT ON (n.locale) n.locale, n.name FROM finance_category_names n
+			WHERE n.category_id = c.id AND (n.workspace_id = $1 OR n.workspace_id IS NULL) ORDER BY n.locale, (n.workspace_id IS NULL)) x), '{}'::jsonb)
+		FROM finance_categories c WHERE `+visibleSQL+` AND c.kind = 'expense'`, a.WorkspaceID)
 	if err != nil {
 		return nil, wrapDB(err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id, name string
-		if err := rows.Scan(&id, &name); err != nil {
+		var loc map[string]string
+		if err := rows.Scan(&id, &name, &loc); err != nil {
 			return nil, wrapDB(err)
 		}
-		names[id] = name
+		names[id], byLocale[id] = name, loc
 	}
 	if err := rows.Err(); err != nil {
 		return nil, wrapDB(err)
@@ -99,7 +107,7 @@ func (s *Store) CurrentBudgetFigures(ctx context.Context, a Actor) ([]BudgetFigu
 		if cat == "" {
 			spent = mb.Total
 		}
-		out = append(out, BudgetFigure{CategoryID: cat, Category: names[cat], Currency: mb.Currency, Budget: r.Amount, Spent: spent})
+		out = append(out, BudgetFigure{CategoryID: cat, Category: names[cat], Names: byLocale[cat], Currency: mb.Currency, Budget: r.Amount, Spent: spent})
 	}
 	return out, nil
 }
@@ -167,22 +175,42 @@ type DueDebt struct {
 	Outstanding  int64
 	DueOn        time.Time
 	AccountID    string
+	// Amount is what is due on DueOn: what is left of the principal, the interest and the fee of the period of a loan, else
+	// the outstanding amount.
+	Amount int64
+	// Period is "5/240" for a loan, else empty.
+	Period string
 }
 
-// nextDebtDueSQL is the date a debt is next due: the first row of its schedule that the principal paid does not cover
-// yet, else its own due date. The schedule is informational (reminders only), it is never a second ledger.
+// nextDebtDueSQL is the date a debt without a loan is next due: the first row of its (typed) schedule that the principal
+// paid does not cover yet, else its own due date. The schedule is informational (reminders only), it is never a second
+// ledger.
 const nextDebtDueSQL = `COALESCE((SELECT min(s.due_on) FROM finance_debt_schedule s WHERE s.debt_id = d.id AND s.status <> 'cancelled'
 	AND (SELECT sum(s2.principal_minor) FROM finance_debt_schedule s2 WHERE s2.debt_id = d.id AND s2.seq <= s.seq AND s2.status <> 'cancelled')
 		> COALESCE((SELECT sum(p.principal_minor) FROM finance_debt_payments p WHERE p.debt_id = d.id AND p.voided_at IS NULL), 0)), d.due_on)`
 
+// nextPeriodJoin joins np: the first period of a loan not paid in full.
+const nextPeriodJoin = `LEFT JOIN LATERAL (SELECT s.seq, s.due_on, s.principal_minor - s.paid_principal_minor + s.interest_minor + s.fee_minor AS amount FROM finance_debt_schedule s
+	WHERE s.debt_id = d.id AND s.status IN ('planned', 'partially_paid') ORDER BY s.seq LIMIT 1) np ON d.loan_method IS NOT NULL`
+
+// debtDueSQL is the date the next thing of a debt is due (needs nextPeriodJoin).
+const debtDueSQL = `(CASE WHEN d.loan_method IS NOT NULL THEN np.due_on ELSE ` + nextDebtDueSQL + ` END)`
+
+// debtDueAmountSQL is what is due then.
+func debtDueAmountSQL() string {
+	return `(CASE WHEN d.loan_method IS NOT NULL THEN np.amount ELSE ` + outstandingSQL + ` END)::bigint`
+}
+
 // DueDebts selects the open debts (not voided, something outstanding) of the workspaces that want debt notifications
-// whose due date is on or before today + days. today is a date (UTC midnight).
+// whose due date is on or before today + days. today is a date (UTC midnight). The date and the amount are the ones of the
+// next period of a loan.
 func (s *Store) DueDebts(ctx context.Context, today time.Time, days int) ([]DueDebt, error) {
-	rows, err := s.pool.Query(ctx, `SELECT d.workspace_id::text, d.id::text, d.kind, d.counterparty, d.currency, `+outstandingSQL+`, `+nextDebtDueSQL+`, d.account_id::text
-		FROM finance_debts d LEFT JOIN finance_settings st ON st.workspace_id = d.workspace_id
-		WHERE d.voided_at IS NULL AND `+nextDebtDueSQL+` IS NOT NULL AND `+nextDebtDueSQL+` <= $1::date + $2::int
+	rows, err := s.pool.Query(ctx, `SELECT d.workspace_id::text, d.id::text, d.kind, d.counterparty, d.currency, `+outstandingSQL+`, `+debtDueSQL+`, d.account_id::text,
+			`+debtDueAmountSQL()+`, COALESCE(np.seq, 0), COALESCE(d.term_months, 0)
+		FROM finance_debts d LEFT JOIN finance_settings st ON st.workspace_id = d.workspace_id `+nextPeriodJoin+`
+		WHERE d.voided_at IS NULL AND `+debtDueSQL+` IS NOT NULL AND `+debtDueSQL+` <= $1::date + $2::int
 		  AND COALESCE(st.notify_debt_due, true) AND `+outstandingSQL+` > 0
-		ORDER BY d.workspace_id, d.due_on, d.id`, today, days)
+		ORDER BY d.workspace_id, `+debtDueSQL+`, d.id`, today, days)
 	if err != nil {
 		return nil, wrapDB(err)
 	}
@@ -190,8 +218,12 @@ func (s *Store) DueDebts(ctx context.Context, today time.Time, days int) ([]DueD
 	var out []DueDebt
 	for rows.Next() {
 		var d DueDebt
-		if err := rows.Scan(&d.WorkspaceID, &d.ID, &d.Kind, &d.Counterparty, &d.Currency, &d.Outstanding, &d.DueOn, &d.AccountID); err != nil {
+		var seq, term int
+		if err := rows.Scan(&d.WorkspaceID, &d.ID, &d.Kind, &d.Counterparty, &d.Currency, &d.Outstanding, &d.DueOn, &d.AccountID, &d.Amount, &seq, &term); err != nil {
 			return nil, wrapDB(err)
+		}
+		if seq > 0 {
+			d.Period = periodLabel(seq, term)
 		}
 		out = append(out, d)
 	}

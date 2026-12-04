@@ -215,6 +215,31 @@ exist: the **workspace switch** (owner or admin, `Settings.notifications`, scree
   `FINANCE_COURIER_INSECURE` (default true), `FINANCE_WEB_ORIGIN` (links), `FINANCE_REMINDER_EVERY` (default 1h).
 - Deploy **courier first** (its catalog): an unknown event type is rejected `event_type_unknown` (logged, harmless).
 
+## Loans paid monthly
+
+A debt can carry loan terms (`finance_debts.loan_*`, V83); without them it works as before. The schedule
+(`finance_debt_schedule`) is derived: `store.Replay` (pure, `loan_schedule.go`) rebuilds it from the terms and the payments
+made after `loan_base_at`, and the store writes it again whenever a payment, a void, an adjustment, a rate change or the
+working-day flag changes. It is only a suggestion for the payment form; the ledger is untouched (principal = transfer, interest
+and fee = one expense/income).
+
+- Methods: `equal_principal`, `flat`, `annuity`, `interest_only`; grace periods pay interest only; a fee per period; the interest
+  of the first period can be by days (`prorate_first_period`).
+- Rate: initial `rate_bps` plus `finance_debt_rate_steps`; a change applies from the first period that starts on or after its day
+  (`SetDebtRate`/`DeleteDebtRate`); paid periods keep their numbers, annuity recomputes the payment.
+- Payments: `schedule_seq` pays that period (and the earlier ones not done, and later ones already due); a payment for no period is a
+  prepayment as a whole. The principal above the periods is a prepayment with `recompute` (the balance is split again) or `offset`
+  (no principal until the prepaid amount is used up; not for `flat`). Principal = balance settles the loan.
+- Existing loans: by contract (`from_contract`, `paid_periods`, optional balance told by the bank) or by remaining balance only.
+  `ConvertDebtToLoan` turns a debt into a loan (earlier payments stay history; voiding one is `loan_payment_before_conversion`);
+  `RemoveDebtLoan` goes back. For an existing debt without payments the balance given wins and `paid_before_minor` follows.
+- Working days: `next_business_day` moves every due date (the periods, and `due_on` of a plain debt) like the installments; the
+  calendar is asked before the transaction opens.
+- Reminders (`DueDebts`) use the first period not done (date, what is left of it, `period` "5/240"). The overview has
+  `upcoming_debts` and `overdue_debts` follows the periods. `debt_rate_changed` and `debt_payment` tell the other members.
+- Deviations: the typed V64 schedule is deleted (not cancelled) when a debt is converted; no audit table exists, so the change of
+  `paid_before_minor` is only visible in the debt itself.
+
 ## Setup (one time)
 
 Commands use the [GitHub CLI](https://cli.github.com) (`gh auth login` first, with admin rights on the repositories). Package visibility and access are set in the GitHub UI (package settings).

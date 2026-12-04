@@ -58,12 +58,35 @@ func (s *Store) dueShift(ctx context.Context, workspaceID string, first time.Tim
 	if s.calendar == nil || code == "" {
 		return businessday.Calendar{}.Next, true, nil
 	}
-	res, err := s.calendar.Calendar(ctx, code, first, addMonths(first, count).AddDate(0, 0, 31))
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			return businessday.Calendar{}.Next, true, nil
+	// the calendar service answers for at most 5 years at a time: a long schedule (a loan of 20 years) is asked in windows
+	// of 4 years and the answers are put together
+	end := addMonths(first, count).AddDate(0, 0, 31)
+	var merged businessday.Calendar
+	complete := true
+	for from := first; !from.After(end); from = addMonths(from, 48) {
+		to := addMonths(from, 48).AddDate(0, 0, -1)
+		if to.After(end) {
+			to = end
 		}
-		return nil, false, err
+		res, err := s.calendar.Calendar(ctx, code, from, to)
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				return businessday.Calendar{}.Next, true, nil
+			}
+			return nil, false, err
+		}
+		if from.Equal(first) {
+			merged = res.Calendar
+			merged.Holidays = map[businessday.Day]struct{}{}
+			merged.Workdays = map[businessday.Day]struct{}{}
+		}
+		for d := range res.Calendar.Holidays {
+			merged.Holidays[d] = struct{}{}
+		}
+		for d := range res.Calendar.Workdays {
+			merged.Workdays[d] = struct{}{}
+		}
+		complete = complete && res.Complete
 	}
-	return res.Calendar.Next, !res.Complete, nil
+	return merged.Next, !complete, nil
 }
