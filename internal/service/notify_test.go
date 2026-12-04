@@ -395,7 +395,7 @@ func TestMemberActivity(t *testing.T) {
 	e.switches(octx, ws, allOn)
 	e.expense(octx, ws, pub.Id, 50_000, food)
 	got := act()
-	if len(got) != 1 || len(got[0].UserIDs) != 3 || got[0].Data["actor"] != "owner" || got[0].Data["line"] != "-50,000 VND (Shared)" {
+	if len(got) != 1 || len(got[0].UserIDs) != 3 || got[0].Data["actor"] != "owner" || got[0].Data["kind"] != "expense" || got[0].Data["amount"] != "50,000 VND" || got[0].Data["account"] != "Shared" || got[0].Data["line"] != "" {
 		t.Fatalf("shared expense: %+v", got)
 	}
 	hasActor := false
@@ -413,7 +413,7 @@ func TestMemberActivity(t *testing.T) {
 	// a transfer between two shared accounts yes, one that touches a private one no
 	e.transfer(octx, ws, pub.Id, pub2.Id, 1_000, nil)
 	got = act()
-	if len(got) != 1 || got[0].Data["line"] != "1,000 VND (Shared → Shared 2)" {
+	if len(got) != 1 || got[0].Data["kind"] != "transfer" || got[0].Data["amount"] != "1,000 VND" || got[0].Data["account"] != "Shared" || got[0].Data["to_account"] != "Shared 2" {
 		t.Fatalf("shared transfer: %+v", got)
 	}
 	e.transfer(octx, ws, pub.Id, priv.Id, 1_000, nil)

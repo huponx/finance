@@ -93,6 +93,14 @@ func (s *Store) CreateAccount(ctx context.Context, a Actor, req *financev1.Creat
 	if req.GetCreditLimitMinor() < 0 || (req.GetCreditLimitMinor() > 0 && typ != "credit_card") {
 		return nil, invalid("a credit limit belongs to a credit card")
 	}
+	dueDay, err := paymentDue(typ, req.GetPaymentDueDay())
+	if err != nil {
+		return nil, err
+	}
+	stmtDay, stmtOffset, err := statementRule(typ, req.GetStatementDay(), req.GetStatementOffsetDays(), dueDay)
+	if err != nil {
+		return nil, err
+	}
 	vis := visibilityName(req.GetVisibility())
 	switch {
 	case !a.Family():
@@ -143,8 +151,9 @@ func (s *Store) CreateAccount(ctx context.Context, a Actor, req *financev1.Creat
 		}
 		var id string
 		if err := tx.QueryRow(ctx, `INSERT INTO finance_accounts (workspace_id, name, type, class, currency, credit_limit_minor, visibility,
-			owner_user_id, include_in_overview, created_by, opened_on) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $8, $10) RETURNING id::text`,
-			a.WorkspaceID, name, typ, class, cur, limit, vis, a.UserID, req.GetIncludeInOverview() && vis != "shared", openedOn).Scan(&id); err != nil {
+			owner_user_id, include_in_overview, created_by, opened_on, payment_due_day, payment_due_next_business_day, statement_day, statement_offset_days)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $8, $10, $11, $12, $13, $14) RETURNING id::text`,
+			a.WorkspaceID, name, typ, class, cur, limit, vis, a.UserID, req.GetIncludeInOverview() && vis != "shared", openedOn, dueDay, req.GetPaymentDueNextBusinessDay() && dueDay != nil, stmtDay, stmtOffset).Scan(&id); err != nil {
 			return nil, err
 		}
 		if vis != "shared" {
@@ -188,6 +197,42 @@ func writeGrants(ctx context.Context, tx pgx.Tx, accountID, grantedBy string, gr
 		}
 	}
 	return nil
+}
+
+// paymentDue checks the payment due day of a new or changed account: 1..31 on a credit card, 0 (none) anywhere. It returns the
+// value to store (nil: none).
+func paymentDue(typ string, day int32) (any, error) {
+	if day == 0 {
+		return nil, nil
+	}
+	if day < 0 || day > 31 {
+		return nil, invalid("the payment due day is a day of the month, 1 to 31")
+	}
+	if typ != "credit_card" {
+		return nil, invalid("a payment due day belongs to a credit card")
+	}
+	return int16(day), nil
+}
+
+// statementRule checks the statement day of a new or changed card: none (0), or 1..31 with an offset of -7..7 days, and only on a
+// card that has a payment due day. It returns the day to store (nil: none) and the offset (0 without a day).
+func statementRule(typ string, day, offset int32, dueDay any) (any, int16, error) {
+	if day == 0 {
+		return nil, 0, nil
+	}
+	if day < 0 || day > 31 {
+		return nil, 0, invalid("the statement day is a day of the month, 1 to 31")
+	}
+	if offset < -7 || offset > 7 {
+		return nil, 0, invalid("the statement can close at most 7 days earlier or later than its day")
+	}
+	if typ != "credit_card" {
+		return nil, 0, invalid("a statement day belongs to a credit card")
+	}
+	if dueDay == nil {
+		return nil, 0, invalid("a statement day needs the payment due day of the card")
+	}
+	return int16(day), int16(offset), nil
 }
 
 // UpdateAccount changes the name, the credit limit and the type. A type of the same class is a label. A change between a
@@ -236,8 +281,45 @@ func (s *Store) UpdateAccount(ctx context.Context, a Actor, req *financev1.Updat
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE finance_accounts SET name = $2, type = $3, class = $4, credit_limit_minor = $5, version = version + 1 WHERE id = $1::uuid`,
-			r.ID, name, typ, class, limit); err != nil {
+		// the payment due day: absent keeps it, 0 clears it, and it stays on a card only
+		day, nextBD := r.DueDay, r.DueNextBD
+		if req.PaymentDueDay != nil {
+			day = int(req.GetPaymentDueDay())
+		}
+		if req.PaymentDueNextBusinessDay != nil {
+			nextBD = req.GetPaymentDueNextBusinessDay()
+		}
+		if typ != "credit_card" {
+			if req.PaymentDueDay != nil && day != 0 {
+				return invalid("a payment due day belongs to a credit card")
+			}
+			day, nextBD = 0, false
+		}
+		dueDay, err := paymentDue(typ, int32(day))
+		if err != nil {
+			return err
+		}
+		if dueDay == nil {
+			nextBD = false
+		}
+		// the statement day: absent keeps it, 0 clears it; it goes with the payment due day (without one there is no statement)
+		stmt, off := r.StmtDay, r.StmtOffset
+		if req.StatementDay != nil {
+			stmt = int(req.GetStatementDay())
+		}
+		if req.StatementOffsetDays != nil {
+			off = int(req.GetStatementOffsetDays())
+		}
+		if dueDay == nil || typ != "credit_card" {
+			stmt, off = 0, 0
+		}
+		stmtDay, stmtOffset, err := statementRule(typ, int32(stmt), int32(off), dueDay)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE finance_accounts SET name = $2, type = $3, class = $4, credit_limit_minor = $5, payment_due_day = $6,
+			payment_due_next_business_day = $7, statement_day = $8, statement_offset_days = $9, version = version + 1 WHERE id = $1::uuid`,
+			r.ID, name, typ, class, limit, dueDay, nextBD, stmtDay, stmtOffset); err != nil {
 			return err
 		}
 		got, err := loadAccount(ctx, tx, a, r.ID, false)

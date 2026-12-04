@@ -62,6 +62,11 @@ type acct struct {
 	Version                                              int64
 	CanView, CanWrite, CanManage                         bool
 	NetCredit, Opening                                   int64
+	// DueDay is the payment due day of a card (0 = none); DueNextBD moves a due date on a day off to the next working day.
+	DueDay    int
+	DueNextBD bool
+	// StmtDay is the day the statement of a card closes (0 = none) and StmtOffset how many days the bank closes it earlier (-) or later (+).
+	StmtDay, StmtOffset int
 	// Allocated is what the savings goals claim on the account (an asset only; see savings.go).
 	Allocated int64
 }
@@ -70,7 +75,8 @@ type acct struct {
 func (a acct) effectiveArchived() bool { return a.Archived || !a.OwnerActive }
 
 const acctCols = `a.id::text, a.name, a.type, a.class, a.currency, COALESCE(a.credit_limit_minor, 0), a.visibility,
-	COALESCE(a.owner_user_id::text, ''), a.include_in_overview, a.archived_at IS NOT NULL, a.version`
+	COALESCE(a.owner_user_id::text, ''), a.include_in_overview, a.archived_at IS NOT NULL, a.version,
+	COALESCE(a.payment_due_day, 0), a.payment_due_next_business_day, COALESCE(a.statement_day, 0), a.statement_offset_days`
 
 func accessCols() string {
 	return ownerActiveSQL("a") + `, ` + canViewSQL("a") + `, ` + canWriteSQL("a") + `, ` + canManageSQL("a")
@@ -90,7 +96,7 @@ func savingsAllocatedSQL(a string) string {
 func scanAcct(row pgx.Row) (acct, error) {
 	var r acct
 	err := row.Scan(&r.ID, &r.Name, &r.Type, &r.Class, &r.Currency, &r.CreditLimit, &r.Visibility, &r.OwnerID, &r.IncludeOverview,
-		&r.Archived, &r.Version, &r.OwnerActive, &r.CanView, &r.CanWrite, &r.CanManage, &r.NetCredit, &r.Opening, &r.Allocated)
+		&r.Archived, &r.Version, &r.DueDay, &r.DueNextBD, &r.StmtDay, &r.StmtOffset, &r.OwnerActive, &r.CanView, &r.CanWrite, &r.CanManage, &r.NetCredit, &r.Opening, &r.Allocated)
 	return r, err
 }
 
@@ -168,6 +174,9 @@ func (r acct) proto() *financev1.Account {
 	if r.Class == "asset" {
 		// a claim of the goals on the balance: it changes no balance. A negative available balance is an underfunded goal.
 		acc.AllocatedMinor, acc.AvailableMinor = r.Allocated, r.balance()-r.Allocated
+	} else {
+		acc.PaymentDueDay, acc.PaymentDueNextBusinessDay = int32(r.DueDay), r.DueNextBD
+		acc.StatementDay, acc.StatementOffsetDays = int32(r.StmtDay), int32(r.StmtOffset)
 	}
 	return acc
 }

@@ -33,6 +33,9 @@ const (
 	TypePlannedDue     = "finance.planned_due"
 	TypeSavings        = "finance.savings_reminder"
 
+	TypeDebtRateChanged = "finance.debt_rate_changed"
+	TypeDebtPayment     = "finance.debt_payment"
+
 	TypeInstallmentDue     = "finance.installment_due"
 	TypeInstallmentOverdue = "finance.installment_overdue"
 )
@@ -261,13 +264,19 @@ func (n *Notifier) Budget(ctx context.Context, a store.Actor) {
 			scopeName = "" // the whole workspace budget
 		}
 		key := fmt.Sprintf("budget:%s:%d:%d", scope, level, f.Budget)
+		data := map[string]string{
+			"workspace": n.workspaceLabel(ctx, a.WorkspaceID), "scope": scopeName,
+			"spent": Money(f.Spent, f.Currency), "budget": Money(f.Budget, f.Currency),
+			"percent": strconv.FormatInt(f.Spent*100/f.Budget, 10), "link": n.link(a.WorkspaceID, "/budgets"),
+		}
+		if scopeName != "" {
+			// the name in each language (the template of a locale reads scope_<locale>, then scope)
+			for loc, name := range f.Names {
+				data["scope_"+loc] = name
+			}
+		}
 		n.send(ctx, a.WorkspaceID, "", period, notifyclient.Request{
-			EventType: typ, IdempotencyKey: "finance:" + a.WorkspaceID + ":" + key + ":" + period, UserIDs: members,
-			Data: map[string]string{
-				"workspace": n.workspaceLabel(ctx, a.WorkspaceID), "scope": scopeName,
-				"spent": Money(f.Spent, f.Currency), "budget": Money(f.Budget, f.Currency),
-				"percent": strconv.FormatInt(f.Spent*100/f.Budget, 10), "link": n.link(a.WorkspaceID, "/budgets"),
-			},
+			EventType: typ, IdempotencyKey: "finance:" + a.WorkspaceID + ":" + key + ":" + period, UserIDs: members, Data: data,
 		})
 	}
 }
@@ -324,12 +333,15 @@ func (n *Notifier) DebtDue(ctx context.Context) error {
 		if _, ok := labels[d.WorkspaceID]; !ok {
 			labels[d.WorkspaceID] = n.workspaceLabel(ctx, d.WorkspaceID)
 		}
+		data := map[string]string{
+			"workspace": labels[d.WorkspaceID], "counterparty": d.Counterparty, "amount": Money(d.Amount, d.Currency),
+			"due_on": due, "state": state, "kind": d.Kind, "link": n.link(d.WorkspaceID, "/debts/"+d.ID),
+		}
+		if d.Period != "" {
+			data["period"] = d.Period
+		}
 		n.send(ctx, d.WorkspaceID, "", due, notifyclient.Request{
-			EventType: TypeDebtDue, IdempotencyKey: "finance:" + d.WorkspaceID + ":" + key + ":" + due, UserIDs: viewers,
-			Data: map[string]string{
-				"workspace": labels[d.WorkspaceID], "counterparty": d.Counterparty, "amount": Money(d.Outstanding, d.Currency),
-				"due_on": due, "state": state, "kind": d.Kind, "link": n.link(d.WorkspaceID, "/debts/"+d.ID),
-			},
+			EventType: TypeDebtDue, IdempotencyKey: "finance:" + d.WorkspaceID + ":" + key + ":" + due, UserIDs: viewers, Data: data,
 		})
 	}
 	return nil
@@ -604,19 +616,101 @@ func (n *Notifier) Activity(ctx context.Context, a store.Actor, tx *financev1.Tr
 	}
 	actor, _ := n.st.UserName(ctx, a.UserID)
 	amount := Money(tx.GetAmountMinor(), tx.GetCurrency())
-	var line string
+	// the figures go separately: the template of the recipient writes the amount and the sign in their language
+	kind := "transfer"
 	switch tx.GetType() {
 	case financev1.TransactionType_TRANSACTION_TYPE_INCOME:
-		line = "+" + amount + " (" + names[0] + ")"
+		kind = "income"
 	case financev1.TransactionType_TRANSACTION_TYPE_EXPENSE:
-		line = "-" + amount + " (" + names[0] + ")"
-	default:
-		line = amount + " (" + names[0] + " → " + names[1] + ")"
+		kind = "expense"
 	}
-	n.send(ctx, a.WorkspaceID, "activity:"+tx.GetId(), "once", notifyclient.Request{
-		EventType: TypeMemberActivity, UserIDs: members,
+	data := map[string]string{
+		"workspace": n.workspaceLabel(ctx, a.WorkspaceID), "actor": actor, "kind": kind, "amount": amount, "account": names[0], "link": n.link(a.WorkspaceID, "/transactions"),
+	}
+	if kind == "transfer" {
+		data["to_account"] = names[1]
+	}
+	n.send(ctx, a.WorkspaceID, "activity:"+tx.GetId(), "once", notifyclient.Request{EventType: TypeMemberActivity, UserIDs: members, Data: data})
+}
+
+// ---- loans ----
+
+// nextAmount is what is left to pay of the next period of a loan (principal, interest and fee), 0 without one.
+func nextAmount(d *financev1.Debt) int64 {
+	p := d.GetNextPeriod()
+	if p == nil {
+		return 0
+	}
+	return p.GetAmountDueMinor() - p.GetPaidPrincipalMinor()
+}
+
+// NextAmount is nextAmount for the callers that read the debt before a change.
+func NextAmount(d *financev1.Debt) int64 { return nextAmount(d) }
+
+func ratePercent(bps int32) string {
+	s := strconv.FormatFloat(float64(bps)/100, 'f', 2, 64)
+	s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
+	return s + "%"
+}
+
+// DebtRateChanged tells the other members who can see the account of a loan that its rate changed the amount of the next
+// period, when the workspace wants debt notifications. before is what the next period was.
+func (n *Notifier) DebtRateChanged(ctx context.Context, a store.Actor, d *financev1.Debt, effectiveOn string, rateBP int32, before int64) {
+	after := nextAmount(d)
+	if d == nil || d.GetNextPeriod() == nil || after == before {
+		return
+	}
+	if !n.enabled(ctx, a.WorkspaceID, func(s *financev1.NotificationSettings) bool { return s.GetDebtDue() }) {
+		return
+	}
+	viewers, err := n.st.AccountViewers(ctx, a.WorkspaceID, d.GetAccountId())
+	if err != nil {
+		n.log.Warn("debt viewers", zap.String("debt", d.GetId()), zap.Error(err))
+		return
+	}
+	var others []string
+	for _, u := range viewers {
+		if u != a.UserID {
+			others = append(others, u)
+		}
+	}
+	key := fmt.Sprintf("debt_rate:%s:%d", d.GetId(), d.GetVersion())
+	n.send(ctx, a.WorkspaceID, key, "once", notifyclient.Request{
+		EventType: TypeDebtRateChanged, UserIDs: others,
 		Data: map[string]string{
-			"workspace": n.workspaceLabel(ctx, a.WorkspaceID), "actor": actor, "line": line, "link": n.link(a.WorkspaceID, "/transactions"),
+			"workspace": n.workspaceLabel(ctx, a.WorkspaceID), "counterparty": d.GetCounterparty(), "rate": ratePercent(rateBP), "effective_on": effectiveOn,
+			"amount": Money(after, d.GetCurrency()), "link": n.link(a.WorkspaceID, "/debts/"+d.GetId()),
 		},
 	})
+}
+
+// DebtPayment tells the other members who can see the account of a debt that a member recorded a payment of it, when the
+// workspace turned member activity on. Courier gathers the ones of a quarter of an hour into one.
+func (n *Notifier) DebtPayment(ctx context.Context, a store.Actor, p *financev1.DebtPayment, d *financev1.Debt) {
+	if !a.Family() || p == nil || d == nil {
+		return
+	}
+	if !n.enabled(ctx, a.WorkspaceID, func(s *financev1.NotificationSettings) bool { return s.GetMemberActivity() }) {
+		return
+	}
+	viewers, err := n.st.AccountViewers(ctx, a.WorkspaceID, d.GetAccountId())
+	if err != nil {
+		n.log.Warn("debt viewers", zap.String("debt", d.GetId()), zap.Error(err))
+		return
+	}
+	var others []string
+	for _, u := range viewers {
+		if u != a.UserID {
+			others = append(others, u)
+		}
+	}
+	actor, _ := n.st.UserName(ctx, a.UserID)
+	data := map[string]string{
+		"workspace": n.workspaceLabel(ctx, a.WorkspaceID), "actor": actor, "counterparty": d.GetCounterparty(),
+		"amount": Money(p.GetTotalMinor(), d.GetCurrency()), "link": n.link(a.WorkspaceID, "/debts/"+d.GetId()),
+	}
+	if p.ScheduleSeq != nil && d.GetLoan() != nil {
+		data["period"] = fmt.Sprintf("%d/%d", p.GetScheduleSeq(), d.GetLoan().GetTermMonths())
+	}
+	n.send(ctx, a.WorkspaceID, "debt_payment:"+p.GetId(), "once", notifyclient.Request{EventType: TypeDebtPayment, UserIDs: others, Data: data})
 }

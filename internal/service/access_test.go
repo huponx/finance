@@ -70,11 +70,13 @@ func TestAccountAccessMatrix(t *testing.T) {
 	// the owner records a transaction on it: invisible to the others, in lists, dashboards, quick add and the account list
 	f.expense(f.mc, f.ws, priv.Id, 100, food)
 	for name, ctx := range map[string]context.Context{"owner": f.oc, "admin": f.ac, "other": f.m2c} {
-		l, _ := f.svc.ListTransactions(ctx, &financev1.ListTransactionsRequest{WorkspaceId: f.ws, Month: f.month()})
+		l, lerr := f.svc.ListTransactions(ctx, &financev1.ListTransactionsRequest{WorkspaceId: f.ws, Month: f.month()})
+		f.ok(lerr)
 		if len(l.Transactions) != 0 {
 			t.Errorf("%s lists %d transactions of a private account", name, len(l.Transactions))
 		}
-		q, _ := f.svc.GetQuickAdd(ctx, &financev1.GetQuickAddRequest{WorkspaceId: f.ws})
+		q, qerr := f.svc.GetQuickAdd(ctx, &financev1.GetQuickAddRequest{WorkspaceId: f.ws})
+		f.ok(qerr)
 		for _, a := range q.Accounts {
 			if a.Account.Id == priv.Id {
 				t.Errorf("%s gets the private account in the quick add", name)
