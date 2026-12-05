@@ -804,3 +804,41 @@ func TestSavingsRemindersAudience(t *testing.T) {
 	_ = priv
 	_ = shr
 }
+
+// Only a restricted goal has grants: private is the owner alone, whatever the request carries.
+func TestPrivateGoalHasNoGrants(t *testing.T) {
+	e := newEnv(t)
+	owner, octx := e.user("owner")
+	ws := e.family(owner)
+	member, mctx := e.user("member")
+	e.join(ws, member, workspaceclient.Member)
+	grant := []*financev1.AccessGrant{{UserId: member, Level: financev1.AccessLevel_ACCESS_LEVEL_WRITE}}
+
+	priv := e.goal(octx, ws, "Mine", 5_000, func(r *financev1.CreateSavingsGoalRequest) {
+		r.Visibility = financev1.AccountVisibility_ACCOUNT_VISIBILITY_PRIVATE
+		r.Grants = grant
+	})
+	if hasGoal(e.goalList(mctx, ws), priv.Id) || len(e.getGoal(octx, ws, priv.Id).Grants) != 0 {
+		t.Error("a private goal was created with a grant")
+	}
+	rest := e.goal(octx, ws, "Tuition", 5_000, func(r *financev1.CreateSavingsGoalRequest) {
+		r.Visibility = financev1.AccountVisibility_ACCOUNT_VISIBILITY_RESTRICTED
+		r.Grants = grant
+	})
+	if !hasGoal(e.goalList(mctx, ws), rest.Id) {
+		t.Fatal("a restricted goal does not reach its grantee")
+	}
+	set := func(version int64, vis financev1.AccountVisibility, g []*financev1.AccessGrant) int64 {
+		r, err := e.svc.SetSavingsGoalAccess(octx, &financev1.SetSavingsGoalAccessRequest{WorkspaceId: ws, GoalId: rest.Id, ExpectedVersion: version, Visibility: vis, Grants: g})
+		e.ok(err)
+		return r.Goal.Version
+	}
+	v := set(rest.Version, financev1.AccountVisibility_ACCOUNT_VISIBILITY_PRIVATE, grant)
+	if hasGoal(e.goalList(mctx, ws), rest.Id) || len(e.getGoal(octx, ws, rest.Id).Grants) != 0 {
+		t.Error("a private goal still reaches the former grantee")
+	}
+	set(v, financev1.AccountVisibility_ACCOUNT_VISIBILITY_RESTRICTED, nil)
+	if hasGoal(e.goalList(mctx, ws), rest.Id) {
+		t.Error("going back to restricted brought the old grant back")
+	}
+}

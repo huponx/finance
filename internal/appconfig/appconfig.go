@@ -22,6 +22,8 @@ type Finance struct {
 	config.Metrics
 	// GRPCTLS: the certificate finance serves gRPC with and the CA it trusts when it dials identity or workspace securely.
 	config.GRPCTLS
+	// Audit: where the events of this API are recorded (AUDIT_ADDR; empty switches auditing off).
+	config.Audit
 
 	Host            string        `env:"HOST" envDefault:"0.0.0.0"`
 	Port            int           `env:"PORT" envDefault:"9090"`

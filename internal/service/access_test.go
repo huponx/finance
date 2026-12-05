@@ -526,3 +526,45 @@ func TestUnusedAccountExceptionIsNarrow(t *testing.T) {
 		t.Error("the ledger changed")
 	}
 }
+
+// Only a restricted account has grants: private is the owner alone, whatever the request carries.
+func TestPrivateAccountHasNoGrants(t *testing.T) {
+	f := newFamily(t)
+	grantOf := func(level financev1.AccessLevel) []*financev1.AccessGrant {
+		return []*financev1.AccessGrant{{UserId: f.mem2, Level: level}}
+	}
+	grants := func(id string) int {
+		r, err := f.svc.ListAccountAccess(f.mc, &financev1.ListAccountAccessRequest{WorkspaceId: f.ws, AccountId: id})
+		f.ok(err)
+		return len(r.Grants)
+	}
+	// created private with a grant: the grant is dropped
+	priv := f.account(f.mc, f.ws, "Mine", bank, 100, func(r *financev1.CreateAccountRequest) {
+		r.Visibility = financev1.AccountVisibility_ACCOUNT_VISIBILITY_PRIVATE
+		r.Grants = grantOf(financev1.AccessLevel_ACCESS_LEVEL_WRITE)
+	})
+	if f.canList(f.m2c, priv.Id) || grants(priv.Id) != 0 {
+		t.Error("a private account was created with a grant")
+	}
+	// restricted gives the access; private takes it away and does not keep it for later
+	rest := f.account(f.mc, f.ws, "Joint", bank, 100, func(r *financev1.CreateAccountRequest) {
+		r.Visibility = financev1.AccountVisibility_ACCOUNT_VISIBILITY_RESTRICTED
+		r.Grants = grantOf(financev1.AccessLevel_ACCESS_LEVEL_WRITE)
+	})
+	if !f.canList(f.m2c, rest.Id) || grants(rest.Id) != 1 {
+		t.Fatal("a restricted account does not reach its grantee")
+	}
+	set := func(version int64, vis financev1.AccountVisibility, g []*financev1.AccessGrant) int64 {
+		r, err := f.svc.SetAccountAccess(f.mc, &financev1.SetAccountAccessRequest{WorkspaceId: f.ws, AccountId: rest.Id, ExpectedVersion: version, Visibility: vis, Grants: g})
+		f.ok(err)
+		return r.Account.Version
+	}
+	v := set(rest.Version, financev1.AccountVisibility_ACCOUNT_VISIBILITY_PRIVATE, grantOf(financev1.AccessLevel_ACCESS_LEVEL_WRITE))
+	if f.canList(f.m2c, rest.Id) || grants(rest.Id) != 0 {
+		t.Error("a private account still reaches the former grantee")
+	}
+	set(v, financev1.AccountVisibility_ACCOUNT_VISIBILITY_RESTRICTED, nil)
+	if f.canList(f.m2c, rest.Id) {
+		t.Error("going back to restricted brought the old grant back")
+	}
+}

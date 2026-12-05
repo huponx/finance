@@ -156,7 +156,7 @@ func (s *Store) CreateAccount(ctx context.Context, a Actor, req *financev1.Creat
 			a.WorkspaceID, name, typ, class, cur, limit, vis, a.UserID, req.GetIncludeInOverview() && vis != "shared", openedOn, dueDay, req.GetPaymentDueNextBusinessDay() && dueDay != nil, stmtDay, stmtOffset).Scan(&id); err != nil {
 			return nil, err
 		}
-		if vis != "shared" {
+		if vis == "restricted" {
 			if err := writeGrants(ctx, tx, id, a.UserID, req.GetGrants()); err != nil {
 				return nil, err
 			}
@@ -422,8 +422,9 @@ func (s *Store) SetAccountAccess(ctx context.Context, a Actor, req *financev1.Se
 				return invalid("a member you share the account with is not in the workspace")
 			}
 		}
+		// only a restricted account has grants: private is the owner alone, shared is everybody
 		grants := req.GetGrants()
-		if vis == "shared" {
+		if vis != "restricted" {
 			grants = nil
 		}
 		if err := writeGrants(ctx, tx, r.ID, a.UserID, grants); err != nil {
