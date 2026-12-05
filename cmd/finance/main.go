@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/huponx/finance/internal/appconfig"
+	"github.com/huponx/finance/internal/audit"
 	"github.com/huponx/finance/internal/notify"
 	"github.com/huponx/finance/internal/service"
 	"github.com/huponx/finance/internal/store"
+	"github.com/huponx/gocommon/auditclient"
 	"github.com/huponx/gocommon/calendarclient"
 	"github.com/huponx/gocommon/config"
 	"github.com/huponx/gocommon/grpcclient"
@@ -108,7 +110,21 @@ func main() {
 		log.Warn("FINANCE_CALENDAR_ADDR is not set: installments that move to a working day know only Saturday and Sunday")
 	}
 
+	// Audit: every call is seen after authentication and before the check of permissions, so a refused call is
+	// recorded too.
+	auditEm, closeAudit, err := auditclient.Connect(ctx, auditclient.ConnectConfig{
+		Addr: cfg.AuditAddr, Audience: cfg.AuditAudience, Insecure: cfg.AuditInsecure, TLS: cfg.ClientTLS(),
+		Tokens: exch, Client: auditclient.Config{Service: "finance", Registerer: reg}, Logger: log, Pool: st.Pool(),
+	})
+	if err != nil {
+		log.Fatal("audit client", zap.Error(err))
+	}
+	defer closeAudit()
+	if cfg.AuditAddr == "" {
+		log.Warn("AUDIT_ADDR is not set: the actions of the finance API are not recorded in the audit log")
+	}
 	grpcOpts := []grpcserver.Option{
+		grpcserver.WithAfterAuthUnary(auditclient.Interceptor{Rules: audit.Rules, Emitter: auditEm}.Unary()),
 		grpcserver.WithLogger(log),
 		grpcserver.WithMetrics(rpc),
 		grpcserver.WithReflection(cfg.IsLocal()),

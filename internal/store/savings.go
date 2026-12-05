@@ -448,7 +448,7 @@ func (s *Store) CreateSavingsGoal(ctx context.Context, a Actor, req *financev1.C
 			RETURNING id::text`, a.WorkspaceID, f.Name, f.Note, cur, f.Target, f.Start, f.TargetDate, f.Monthly, f.ReminderDay, vis, a.UserID).Scan(&id); err != nil {
 			return nil, err
 		}
-		if vis != "shared" {
+		if vis == "restricted" {
 			if err := writeGoalGrants(ctx, tx, id, a.UserID, req.GetGrants()); err != nil {
 				return nil, err
 			}
@@ -545,8 +545,9 @@ func (s *Store) SetSavingsGoalAccess(ctx context.Context, a Actor, req *financev
 		if err := checkGrants(ctx, tx, a, g.OwnerID, req.GetGrants()); err != nil {
 			return err
 		}
+		// only a restricted goal has grants: private is the owner alone, shared is everybody
 		grants := req.GetGrants()
-		if vis == "shared" {
+		if vis != "restricted" {
 			grants = nil
 		}
 		if err := writeGoalGrants(ctx, tx, g.ID, a.UserID, grants); err != nil {

@@ -364,13 +364,20 @@ func (s *Store) GetDashboard(ctx context.Context, a Actor, req *financev1.GetDas
 	if out.SavingsTotal, out.UnderfundedGoals, err = s.dashboardSavings(ctx, a); err != nil {
 		return nil, err
 	}
-	if out.UpcomingDebts, err = s.upcomingDebts(ctx, a, localToday, 10); err != nil {
+	allDebts, debtsTotal, err := s.upcomingDebts(ctx, a, localToday, dueScanLimit)
+	if err != nil {
 		return nil, err
 	}
-	if out.UpcomingInstallments, out.OverdueInstallments, err = s.upcomingInstallments(ctx, a, localToday, 10); err != nil {
+	out.UpcomingDebts, out.UpcomingDebtsTotal = firstN(allDebts, 10), debtsTotal
+	if out.UpcomingInstallments, out.UpcomingInstallmentsTotal, out.OverdueInstallments, err = s.upcomingInstallments(ctx, a, localToday, 10); err != nil {
 		return nil, err
 	}
-	if out.UpcomingCards, err = s.upcomingCards(ctx, a, list.Accounts, localToday, 10); err != nil {
+	allCards, cardsTotal, err := s.upcomingCards(ctx, a, list.Accounts, localToday, dueScanLimit)
+	if err != nil {
+		return nil, err
+	}
+	out.UpcomingCards, out.UpcomingCardsTotal = firstN(allCards, 10), cardsTotal
+	if out.DueThisMonth, err = s.dueThisMonth(ctx, a, localToday, allCards, allDebts); err != nil {
 		return nil, err
 	}
 	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM finance_debts d JOIN finance_accounts ac ON ac.id = d.account_id
@@ -382,23 +389,24 @@ func (s *Store) GetDashboard(ctx context.Context, a Actor, req *financev1.GetDas
 
 // upcomingDebts is the next thing to pay of every open debt the caller can see: the first period of a loan not paid in full,
 // else the due date of the debt. Soonest first; a period past its date stays at the top.
-func (s *Store) upcomingDebts(ctx context.Context, a Actor, today time.Time, limit int) ([]*financev1.DebtDue, error) {
-	rows, err := s.pool.Query(ctx, `SELECT d.id::text, d.kind, d.counterparty, d.currency, `+debtDueSQL+`, `+debtDueAmountSQL()+`, COALESCE(np.seq, 0), COALESCE(d.term_months, 0)
+func (s *Store) upcomingDebts(ctx context.Context, a Actor, today time.Time, limit int) ([]*financev1.DebtDue, int32, error) {
+	rows, err := s.pool.Query(ctx, `SELECT d.id::text, d.kind, d.counterparty, d.currency, `+debtDueSQL+`, `+debtDueAmountSQL()+`, COALESCE(np.seq, 0), COALESCE(d.term_months, 0), count(*) OVER()
 		FROM finance_debts d JOIN finance_accounts ac ON ac.id = d.account_id `+nextPeriodJoin+`
 		WHERE d.workspace_id = $1 AND d.voided_at IS NULL AND `+outstandingSQL+` > 0 AND `+canViewSQL("ac")+` AND `+debtDueSQL+` IS NOT NULL
 		ORDER BY `+debtDueSQL+`, d.id LIMIT `+itoa(limit), a.WorkspaceID, a.UserID)
 	if err != nil {
-		return nil, wrapDB(err)
+		return nil, 0, wrapDB(err)
 	}
 	defer rows.Close()
+	var total int32
 	var out []*financev1.DebtDue
 	for rows.Next() {
 		var id, kind string
 		var due time.Time
 		var x financev1.DebtDue
 		var seq, term int
-		if err := rows.Scan(&id, &kind, &x.Counterparty, &x.Currency, &due, &x.AmountDueMinor, &seq, &term); err != nil {
-			return nil, wrapDB(err)
+		if err := rows.Scan(&id, &kind, &x.Counterparty, &x.Currency, &due, &x.AmountDueMinor, &seq, &term, &total); err != nil {
+			return nil, 0, wrapDB(err)
 		}
 		x.DebtId, x.DueOn, x.Overdue = id, formatDate(due), due.Before(today)
 		x.Kind = financev1.DebtKind_DEBT_KIND_BORROW
@@ -410,7 +418,72 @@ func (s *Store) upcomingDebts(ctx context.Context, a Actor, today time.Time, lim
 		}
 		out = append(out, &x)
 	}
-	return out, wrapDB(rows.Err())
+	return out, total, wrapDB(rows.Err())
+}
+
+// dueScanLimit is how many dues of each kind are read to add up what is due in the month: far more than a family has.
+const dueScanLimit = 1000
+
+func firstN[T any](l []T, n int) []T {
+	if len(l) > n {
+		return l[:n]
+	}
+	return l
+}
+
+// dueThisMonth adds up, per currency, what is to be paid by the last day of the month of today (overdue included): the
+// payments of the cards and the loans borrowed that are due by then (the lists the dashboard read already), and every open
+// period of the installment plans.
+func (s *Store) dueThisMonth(ctx context.Context, a Actor, today time.Time, cards []*financev1.CardDue, debts []*financev1.DebtDue) ([]*financev1.MonthDue, error) {
+	end := time.Date(today.Year(), today.Month()+1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, -1)
+	last := formatDate(end)
+	by := map[string]*financev1.MonthDue{}
+	of := func(cur string) *financev1.MonthDue {
+		if by[cur] == nil {
+			by[cur] = &financev1.MonthDue{Currency: cur}
+		}
+		return by[cur]
+	}
+	for _, c := range cards {
+		if c.DueOn <= last {
+			of(c.Currency).CardsMinor += c.RegularOwedMinor
+		}
+	}
+	for _, d := range debts {
+		if d.Kind == financev1.DebtKind_DEBT_KIND_BORROW && d.DueOn <= last {
+			of(d.Currency).DebtsMinor += d.AmountDueMinor
+		}
+	}
+	rows, err := s.pool.Query(ctx, `SELECT pl.currency, COALESCE(sum(p.amount_due_minor - p.paid_minor - p.waived_minor), 0)::bigint
+		FROM finance_installment_plans pl JOIN finance_accounts ac ON ac.id = pl.account_id
+		JOIN finance_installment_periods p ON p.plan_id = pl.id
+		WHERE pl.workspace_id = $1 AND pl.status = 'active' AND `+canViewSQL("ac")+` AND `+openPeriodSQL+` AND p.due_on <= $3
+		GROUP BY pl.currency`, a.WorkspaceID, a.UserID, end)
+	if err != nil {
+		return nil, wrapDB(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cur string
+		var n int64
+		if err := rows.Scan(&cur, &n); err != nil {
+			return nil, wrapDB(err)
+		}
+		of(cur).InstallmentsMinor += n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, wrapDB(err)
+	}
+	keys := make([]string, 0, len(by))
+	for k := range by {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]*financev1.MonthDue, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, by[k])
+	}
+	return out, nil
 }
 
 // openPeriodSQL is a period of a plan that can still be paid: not historical, not paid, waived or cancelled.
@@ -418,40 +491,41 @@ const openPeriodSQL = `p.historical = false AND p.status IN ('planned', 'charged
 
 // upcomingInstallments is the first open period of every active plan on a card the caller can see, soonest first, and the
 // number of open periods past their date (of all those plans, not only the listed ones).
-func (s *Store) upcomingInstallments(ctx context.Context, a Actor, today time.Time, limit int) ([]*financev1.InstallmentDue, int32, error) {
+func (s *Store) upcomingInstallments(ctx context.Context, a Actor, today time.Time, limit int) ([]*financev1.InstallmentDue, int32, int32, error) {
 	rows, err := s.pool.Query(ctx, `SELECT pl.id::text, pl.account_id::text, pl.name, ac.name, pl.currency, np.due_on,
-			np.amount_due_minor - np.paid_minor - np.waived_minor, np.seq, pl.installment_count
+			np.amount_due_minor - np.paid_minor - np.waived_minor, np.seq, pl.installment_count, count(*) OVER()
 		FROM finance_installment_plans pl JOIN finance_accounts ac ON ac.id = pl.account_id
 		JOIN LATERAL (SELECT p.due_on, p.amount_due_minor, p.paid_minor, p.waived_minor, p.seq, p.id FROM finance_installment_periods p
 			WHERE p.plan_id = pl.id AND `+openPeriodSQL+` ORDER BY p.due_on, p.seq LIMIT 1) np ON true
 		WHERE pl.workspace_id = $1 AND pl.status = 'active' AND `+canViewSQL("ac")+`
 		ORDER BY np.due_on, np.id LIMIT `+itoa(limit), a.WorkspaceID, a.UserID)
 	if err != nil {
-		return nil, 0, wrapDB(err)
+		return nil, 0, 0, wrapDB(err)
 	}
 	defer rows.Close()
 	var out []*financev1.InstallmentDue
+	var total int32
 	for rows.Next() {
 		var x financev1.InstallmentDue
 		var due time.Time
 		var seq, count int
-		if err := rows.Scan(&x.PlanId, &x.AccountId, &x.PlanName, &x.AccountName, &x.Currency, &due, &x.RemainingMinor, &seq, &count); err != nil {
-			return nil, 0, wrapDB(err)
+		if err := rows.Scan(&x.PlanId, &x.AccountId, &x.PlanName, &x.AccountName, &x.Currency, &due, &x.RemainingMinor, &seq, &count, &total); err != nil {
+			return nil, 0, 0, wrapDB(err)
 		}
 		x.DueOn, x.Overdue, x.Period = formatDate(due), due.Before(today), periodLabel(seq, count)
 		out = append(out, &x)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, wrapDB(err)
+		return nil, 0, 0, wrapDB(err)
 	}
 	var overdue int32
 	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM finance_installment_plans pl JOIN finance_accounts ac ON ac.id = pl.account_id
 		JOIN finance_installment_periods p ON p.plan_id = pl.id
 		WHERE pl.workspace_id = $1 AND pl.status = 'active' AND `+canViewSQL("ac")+` AND `+openPeriodSQL+` AND p.due_on < $3`,
 		a.WorkspaceID, a.UserID, today).Scan(&overdue); err != nil {
-		return nil, 0, wrapDB(err)
+		return nil, 0, 0, wrapDB(err)
 	}
-	return out, overdue, nil
+	return out, total, overdue, nil
 }
 
 // nextPaymentDue is the next time the day of the month dueDay comes, today included; a month without the day gives its last
@@ -474,7 +548,7 @@ func nextPaymentDue(today time.Time, dueDay int, shift func(time.Time) time.Time
 // upcomingCards is the next payment of every card (of the accounts the caller sees) that has a payment due day and owes
 // something apart from its installments, soonest first. A card with a statement day asks what its statement asks (see
 // cardStatementDue); one without asks its whole regular balance.
-func (s *Store) upcomingCards(ctx context.Context, a Actor, accounts []*financev1.Account, today time.Time, limit int) ([]*financev1.CardDue, error) {
+func (s *Store) upcomingCards(ctx context.Context, a Actor, accounts []*financev1.Account, today time.Time, limit int) ([]*financev1.CardDue, int32, error) {
 	type card struct {
 		ac            *financev1.Account
 		regular, inst int64
@@ -487,7 +561,7 @@ func (s *Store) upcomingCards(ctx context.Context, a Actor, accounts []*financev
 		}
 		inst, _, err := installmentOwed(ctx, s.pool, ac.Id, ac.BalanceMinor)
 		if err != nil {
-			return nil, wrapDB(err)
+			return nil, 0, wrapDB(err)
 		}
 		if ac.BalanceMinor-inst <= 0 {
 			continue
@@ -496,7 +570,7 @@ func (s *Store) upcomingCards(ctx context.Context, a Actor, accounts []*financev
 		if ac.PaymentDueNextBusinessDay && shift == nil {
 			// asked once for the months around today: the last statement may be two months back, the next due date two months ahead
 			if shift, _, err = s.dueShift(ctx, a.WorkspaceID, today.AddDate(0, -2, 0), 6); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 		}
 	}
@@ -513,7 +587,7 @@ func (s *Store) upcomingCards(ctx context.Context, a Actor, accounts []*financev
 			cy := statementCycleOf(today, int(c.ac.StatementDay), int(c.ac.StatementOffsetDays), int(c.ac.PaymentDueDay), sh)
 			charges, err := s.chargesSince(ctx, c.ac.Id, cy.Stmt)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			if unpaid := c.regular - charges; unpaid > 0 {
 				// the statement that closed last still has something to pay: spending after it is not in it
@@ -526,10 +600,11 @@ func (s *Store) upcomingCards(ctx context.Context, a Actor, accounts []*financev
 		out = append(out, x)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].DueOn < out[j].DueOn })
+	total := int32(len(out))
 	if len(out) > limit {
 		out = out[:limit]
 	}
-	return out, nil
+	return out, total, nil
 }
 
 // ---- reports ----

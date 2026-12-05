@@ -43,6 +43,9 @@ func TestDashboardInstallments(t *testing.T) {
 	if l.PlanId != p.Id || l.AccountId != mine.Id || l.PlanName != "Phone" || l.AccountName != "Mine" || l.Period != "3/6" || l.DueOn != "2026-12-05" || l.RemainingMinor != 5_000_000 || l.Overdue {
 		t.Fatalf("line %+v", l)
 	}
+	if d.UpcomingInstallmentsTotal != 1 {
+		t.Fatalf("total %d", d.UpcomingInstallmentsTotal)
+	}
 	if d.OverdueInstallments != 0 {
 		t.Fatalf("overdue %d", d.OverdueInstallments)
 	}
@@ -50,6 +53,10 @@ func TestDashboardInstallments(t *testing.T) {
 	// the period 3 is past its date a month later: the same line, now overdue, and one period is counted
 	e.now = time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	d = e.dashboard(octx, ws)
+	// the overdue period is still to pay in December: 5M, and the January ones are not due this month
+	if len(d.DueThisMonth) != 1 || d.DueThisMonth[0].InstallmentsMinor != 5_000_000 || d.DueThisMonth[0].CardsMinor != 0 {
+		t.Fatalf("due this month %v", d.DueThisMonth)
+	}
 	if len(d.UpcomingInstallments) != 1 || !d.UpcomingInstallments[0].Overdue || d.OverdueInstallments != 1 {
 		t.Fatalf("lines %v overdue %d", d.UpcomingInstallments, d.OverdueInstallments)
 	}
@@ -88,6 +95,9 @@ func TestDashboardCards(t *testing.T) {
 	got := map[string]*financev1.CardDue{}
 	for _, c := range d.UpcomingCards {
 		got[c.AccountName] = c
+	}
+	if d.UpcomingCardsTotal != 2 {
+		t.Fatalf("total %d", d.UpcomingCardsTotal)
 	}
 	if len(got) != 2 || len(d.UpcomingCards) != 2 {
 		t.Fatalf("cards %v", d.UpcomingCards)
@@ -208,6 +218,10 @@ func TestDashboardCardStatement(t *testing.T) {
 		if c.RegularOwedMinor != want.amount || c.DueOn != want.due || c.Estimated != want.est || c.Overdue {
 			t.Errorf("%s: %+v, want %d due %s estimated %v", name, c, want.amount, want.due, want.est)
 		}
+	}
+	// due by the end of November: the four cards of the 25th (10 + 10 + 12 + 12M); the card that paid its statement is due in December
+	if len(d.DueThisMonth) != 1 || d.DueThisMonth[0].CardsMinor != 44_000_000 {
+		t.Errorf("due this month %v", d.DueThisMonth)
 	}
 	if c := cardLine(t, d, main.Id); c.StatementOn != "2026-11-05" {
 		t.Errorf("statement of main: %s", c.StatementOn)
