@@ -12,10 +12,10 @@ import (
 // the owner or an admin of the workspace.
 
 // ownerActiveSQL: the owner of a non-shared account still belongs to the workspace. A member who left takes the
-// access to their private accounts with them: the accounts are then treated as archived and hidden.
+// access to their private accounts with them: the accounts are then treated as archived and hidden. The members are
+// the @members of the query (members.go): the query must have the workspace as its first argument.
 func ownerActiveSQL(a string) string {
-	return fmt.Sprintf(`(%[1]s.visibility = 'shared' OR EXISTS (SELECT 1 FROM workspace_members om
-		WHERE om.workspace_id = %[1]s.workspace_id AND om.user_id = %[1]s.owner_user_id))`, a)
+	return fmt.Sprintf(`(%[1]s.visibility = 'shared' OR COALESCE(%[1]s.owner_user_id = ANY(@members), false))`, a)
 }
 
 // canViewSQL: shared, or owned by the caller, or granted to the caller. Being the owner or an admin of the

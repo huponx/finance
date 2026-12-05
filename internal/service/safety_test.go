@@ -359,8 +359,8 @@ func TestLedgerEntriesAreImmutable(t *testing.T) {
 	if _, err := e.pool.Exec(context.Background(), `DELETE FROM finance_ledger_entries WHERE account_id::text = $1`, b.Id); err == nil {
 		t.Error("an entry was deleted")
 	}
-	// but deleting the workspace cascades
-	if _, err := e.pool.Exec(context.Background(), `DELETE FROM workspace_workspaces WHERE id::text = $1`, ws); err != nil {
+	// but deleting the workspace (the workspace service asks finance to remove its data first) works
+	if err := e.st.ResetWorkspace(context.Background(), ws, true); err != nil {
 		t.Errorf("deleting the workspace: %v", err)
 	}
 }

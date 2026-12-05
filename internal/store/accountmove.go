@@ -412,8 +412,8 @@ func planMove(ctx context.Context, tx pgx.Tx, a, t Actor, requested []string) (*
 		return nil, err
 	}
 	rows, err := tx.Query(ctx, `SELECT g.account_id::text, g.user_id::text FROM finance_account_access g
-		WHERE g.account_id = ANY($1::uuid[]) AND ($2::bool OR NOT EXISTS (SELECT 1 FROM workspace_members m WHERE m.workspace_id = $3 AND m.user_id = g.user_id))
-		ORDER BY 1, 2`, p.ids, !t.Family(), t.WorkspaceID)
+		WHERE $1::uuid IS NOT NULL AND g.account_id = ANY($2::uuid[]) AND ($3::bool OR NOT (g.user_id = ANY(@members)))
+		ORDER BY 1, 2`, t.WorkspaceID, p.ids, !t.Family())
 	if err != nil {
 		return nil, err
 	}
@@ -536,9 +536,9 @@ func (s *Store) MoveAccounts(ctx context.Context, a, t Actor, req *financev1.Mov
 		}{
 			{`UPDATE finance_accounts SET workspace_id = $1, visibility = $2, include_in_overview = $3, version = version + 1 WHERE id = ANY($4::uuid[])`,
 				[]any{t.WorkspaceID, vis, include, p.ids}},
-			{`DELETE FROM finance_account_access WHERE account_id = ANY($1::uuid[]) AND ($2::bool OR NOT EXISTS
-				(SELECT 1 FROM workspace_members m WHERE m.workspace_id = $3 AND m.user_id = finance_account_access.user_id))`,
-				[]any{p.ids, !t.Family() || vis == "shared", t.WorkspaceID}},
+			// the grants of users who are not members of the target workspace (@members: the members of $1)
+			{`DELETE FROM finance_account_access WHERE $1::uuid IS NOT NULL AND account_id = ANY($2::uuid[]) AND ($3::bool OR NOT (user_id = ANY(@members)))`,
+				[]any{t.WorkspaceID, p.ids, !t.Family() || vis == "shared"}},
 			{`UPDATE finance_transactions SET workspace_id = $1 WHERE id = ANY($2::uuid[])`, []any{t.WorkspaceID, sets.tx}},
 			{`UPDATE finance_transaction_splits s SET workspace_id = $1, category_id = m.new_id
 				FROM unnest($3::uuid[], $4::uuid[]) AS m (old_id, new_id)

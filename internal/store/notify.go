@@ -5,8 +5,11 @@ import (
 	"errors"
 	"time"
 
+	"github.com/huponx/gocommon/apperror"
+	"github.com/huponx/gocommon/identityclient"
 	financev1 "github.com/huponx/protogen/go/finance/v1"
 	"github.com/jackc/pgx/v5"
+	"google.golang.org/grpc/codes"
 )
 
 // NotificationLogTTL is how long the log of sent alerts is kept.
@@ -114,40 +117,41 @@ func (s *Store) CurrentBudgetFigures(ctx context.Context, a Actor) ([]BudgetFigu
 
 // MemberIDs lists the users of a workspace, optionally without one of them.
 func (s *Store) MemberIDs(ctx context.Context, workspaceID, except string) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `SELECT user_id::text FROM workspace_members WHERE workspace_id = $1 AND user_id::text <> $2 ORDER BY user_id`, workspaceID, except)
+	ids, err := memberIDs(ctx, s.dir, workspaceID)
 	if err != nil {
-		return nil, wrapDB(err)
+		return nil, err
 	}
-	defer rows.Close()
 	var out []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, wrapDB(err)
+	for _, id := range ids {
+		if id != except {
+			out = append(out, id)
 		}
-		out = append(out, id)
 	}
-	return out, wrapDB(rows.Err())
+	return out, nil
 }
 
 // WorkspaceName is the name of a workspace (empty for a personal one).
 func (s *Store) WorkspaceName(ctx context.Context, workspaceID string) (string, error) {
-	var n string
-	err := s.pool.QueryRow(ctx, `SELECT name FROM workspace_workspaces WHERE id = $1`, workspaceID).Scan(&n)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+	if s.dir == nil {
+		return "", apperror.Internal("the workspace directory is not configured")
 	}
-	return n, wrapDB(err)
+	info, err := s.dir.Info(ctx, workspaceID)
+	if err != nil {
+		if apperror.From(err).Code == codes.NotFound {
+			return "", nil
+		}
+		return "", err
+	}
+	return info.Name, nil
 }
 
 // UserName is the display name of a user of identity.
 func (s *Store) UserName(ctx context.Context, userID string) (string, error) {
-	var n string
-	err := s.pool.QueryRow(ctx, `SELECT name FROM identity_users WHERE id = $1`, userID).Scan(&n)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+	if s.users == nil {
+		return "", apperror.Internal("the identity directory is not configured")
 	}
-	return n, wrapDB(err)
+	u, _, err := identityclient.One(ctx, s.users, userID)
+	return u.Name, err
 }
 
 // SharedAccountNames returns the names of the accounts and whether every one of them is shared (visible to the whole
@@ -232,8 +236,8 @@ func (s *Store) DueDebts(ctx context.Context, today time.Time, days int) ([]DueD
 
 // AccountViewers lists the members of the workspace who can see the account (the ones a debt of it is shown to).
 func (s *Store) AccountViewers(ctx context.Context, workspaceID, accountID string) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `SELECT m.user_id::text FROM workspace_members m JOIN finance_accounts a ON a.id = $2::uuid AND a.workspace_id = m.workspace_id
-		WHERE m.workspace_id = $1 AND `+canViewFor("a", "m.user_id")+` ORDER BY m.user_id`, workspaceID, accountID)
+	rows, err := s.pool.Query(ctx, `SELECT m.user_id::text FROM unnest(@members) AS m (user_id) JOIN finance_accounts a ON a.id = $2::uuid AND a.workspace_id = $1
+		WHERE `+canViewFor("a", "m.user_id")+` ORDER BY m.user_id`, workspaceID, accountID)
 	if err != nil {
 		return nil, wrapDB(err)
 	}

@@ -46,10 +46,10 @@ github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX
 github.com/google/gofuzz v1.0.0/go.mod h1:dBl0BpW6vV/+mYPU4Po3pmUjxk6FQPldtuIdl/M65Eg=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
-github.com/huponx/gocommon v0.12.0 h1:FeXJsFsyKfj4u2SrBaipWspC9dFdxT2zJF0YsJ/w9dw=
-github.com/huponx/gocommon v0.12.0/go.mod h1:g1oFq/naLUP2pVWuaC029vHxBvSbW7fqQok+QD+4hWQ=
-github.com/huponx/protogen/go v0.5.3 h1:4or0wmOztrIuzLX95gDNe2pxcjokjK1O72keCWwy+Vg=
-github.com/huponx/protogen/go v0.5.3/go.mod h1:lbzMEyJd70W+iGJNE1cGnT7KxZ1lKniDqp26VYBej2E=
+github.com/huponx/gocommon v0.13.0 h1:SaIqwbLU3V9/ItWltlOCPUEpG8lsFG/S5plfZNE84AE=
+github.com/huponx/gocommon v0.13.0/go.mod h1:zUMB/4kkghnWWwgnfzzMh/1sAMv7tFPBAK/sNWTkkpU=
+github.com/huponx/protogen/go v0.5.5 h1:F23xxcoAsZ+juyqFJMtJGNRofl+srmnGM/S1NQ8refw=
+github.com/huponx/protogen/go v0.5.5/go.mod h1:lbzMEyJd70W+iGJNE1cGnT7KxZ1lKniDqp26VYBej2E=
 github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=
 github.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=
 github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=
