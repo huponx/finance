@@ -496,7 +496,7 @@ func (s *Store) resolvePayer(ctx context.Context, tx pgx.Tx, a Actor, paidBy str
 	if paidBy == "" || paidBy == a.UserID {
 		return a.UserID, nil
 	}
-	ok, err := isMember(ctx, tx, a.WorkspaceID, paidBy)
+	ok, err := s.isMember(ctx, a.WorkspaceID, paidBy)
 	if err != nil {
 		return "", err
 	}

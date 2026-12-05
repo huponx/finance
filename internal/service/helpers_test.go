@@ -11,14 +11,17 @@ import (
 	"github.com/huponx/finance/internal/store"
 	"github.com/huponx/gocommon/apperror"
 	"github.com/huponx/gocommon/authn"
+	"github.com/huponx/gocommon/identityclient"
 	"github.com/huponx/gocommon/workspaceclient"
 	financev1 "github.com/huponx/protogen/go/finance/v1"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc/codes"
 )
 
-// These tests need a database migrated to V61 or later: FINANCE_TEST_POSTGRES_URL. They create their own users and
-// workspaces and delete everything they made.
+// These tests need a database migrated to V94 or later: FINANCE_TEST_POSTGRES_URL. Users and workspaces are not in this
+// database (identity and workspace own them): the tests make them in fakes (identityclient.Fake, workspaceclient.Fake
+// for the caller and workspaceclient.FakeDirectory for the member lists) and delete the finance rows of every workspace
+// they made when they end.
 
 type tenv struct {
 	t    *testing.T
@@ -26,8 +29,12 @@ type tenv struct {
 	st   *store.Store
 	svc  *Service
 	fake *workspaceclient.Fake
-	pfx  string
-	now  time.Time
+	dir  *workspaceclient.FakeDirectory
+	ids  *identityclient.Fake
+	// workspaces are the ones the test made, cleaned up at the end
+	workspaces []string
+	pfx        string
+	now        time.Time
 }
 
 func newEnv(t *testing.T) *tenv {
@@ -47,62 +54,60 @@ func newEnv(t *testing.T) *tenv {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	e := &tenv{t: t, pool: pool, fake: workspaceclient.NewFake(), pfx: fmt.Sprintf("fin%d", time.Now().UnixNano()), now: time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)}
+	e := &tenv{t: t, pool: pool, fake: workspaceclient.NewFake(), dir: workspaceclient.NewFakeDirectory(), ids: identityclient.NewFake(), pfx: fmt.Sprintf("fin%d", time.Now().UnixNano()), now: time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)}
 	e.st = store.NewFromPool(pool)
 	e.st.SetClock(func() time.Time { return e.now })
+	e.st.SetDirectory(e.dir)
+	e.st.SetUsers(e.ids)
 	e.svc = New(e.st, e.fake)
 	t.Cleanup(func() {
-		ctx := context.Background()
-		_, _ = pool.Exec(ctx, `DELETE FROM workspace_workspaces WHERE created_by IN (SELECT id FROM identity_users WHERE email LIKE $1)`, e.pfx+"%")
-		_, _ = pool.Exec(ctx, `DELETE FROM identity_users WHERE email LIKE $1`, e.pfx+"%")
+		for _, ws := range e.workspaces {
+			if err := e.st.ResetWorkspace(context.Background(), ws, true); err != nil {
+				t.Errorf("clean up %s: %v", ws, err)
+			}
+		}
 	})
 	return e
 }
 
 func (e *tenv) user(name string) (string, context.Context) {
 	e.t.Helper()
-	var id string
-	if err := e.pool.QueryRow(context.Background(), `INSERT INTO identity_users (email, name) VALUES ($1, $2) RETURNING id::text`,
-		e.pfx+"-"+name+"@example.test", name).Scan(&id); err != nil {
-		e.t.Fatal(err)
-	}
+	id := uuid.NewString()
+	e.ids.Set(identityclient.User{ID: id, Email: e.pfx + "-" + name + "@example.test", Name: name})
 	return id, authn.WithPrincipal(context.Background(), &authn.Principal{Subject: id, ClientID: "gatekeeper"})
+}
+
+// workspace makes a workspace with its owner in the fakes.
+func (e *tenv) workspace(owner string, kind workspaceclient.Kind, name string) string {
+	e.t.Helper()
+	id := uuid.NewString()
+	e.workspaces = append(e.workspaces, id)
+	e.dir.AddWorkspace(id, kind, name)
+	e.dir.SetMember(id, owner, workspaceclient.Owner)
+	e.fake.Set(owner, id, workspaceclient.Membership{Role: workspaceclient.Owner, Kind: kind})
+	return id
 }
 
 // personal creates the personal workspace of the user.
 func (e *tenv) personal(user string) string {
 	e.t.Helper()
-	var id string
-	if err := e.pool.QueryRow(context.Background(), `INSERT INTO workspace_workspaces (kind, created_by, personal_owner_id) VALUES ('personal', $1, $1) RETURNING id::text`, user).Scan(&id); err != nil {
-		e.t.Fatal(err)
-	}
-	_, _ = e.pool.Exec(context.Background(), `INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'owner')`, id, user)
-	e.fake.Set(user, id, workspaceclient.Membership{Role: workspaceclient.Owner, Kind: workspaceclient.Personal})
-	return id
+	return e.workspace(user, workspaceclient.Personal, "")
 }
 
 func (e *tenv) family(owner string) string {
 	e.t.Helper()
-	var id string
-	if err := e.pool.QueryRow(context.Background(), `INSERT INTO workspace_workspaces (kind, name, created_by) VALUES ('family', 'Home', $1) RETURNING id::text`, owner).Scan(&id); err != nil {
-		e.t.Fatal(err)
-	}
-	_, _ = e.pool.Exec(context.Background(), `INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'owner')`, id, owner)
-	e.fake.Set(owner, id, workspaceclient.Membership{Role: workspaceclient.Owner, Kind: workspaceclient.Family})
-	return id
+	return e.workspace(owner, workspaceclient.Family, "Home")
 }
 
 func (e *tenv) join(ws, user string, role workspaceclient.Role) {
 	e.t.Helper()
-	if _, err := e.pool.Exec(context.Background(), `INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, $3)`, ws, user, string(role)); err != nil {
-		e.t.Fatal(err)
-	}
+	e.dir.SetMember(ws, user, role)
 	e.fake.Set(user, ws, workspaceclient.Membership{Role: role, Kind: workspaceclient.Family})
 }
 
 func (e *tenv) leave(ws, user string) {
 	e.t.Helper()
-	_, _ = e.pool.Exec(context.Background(), `DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2`, ws, user)
+	e.dir.RemoveMember(ws, user)
 	e.fake.Remove(user, ws)
 }
 

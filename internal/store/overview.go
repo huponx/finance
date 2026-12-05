@@ -134,8 +134,7 @@ func (s *Store) GetQuickAdd(ctx context.Context, a Actor, _ *financev1.GetQuickA
 	out.LastPayer = a.UserID
 	var payer string
 	err = s.pool.QueryRow(ctx, `SELECT u.subject_id::text FROM finance_user_usage u
-		JOIN workspace_members m ON m.workspace_id = u.workspace_id AND m.user_id = u.subject_id
-		WHERE u.workspace_id = $1 AND u.user_id = $2 AND u.kind = 'payer' ORDER BY u.last_used_at DESC LIMIT 1`, a.WorkspaceID, a.UserID).Scan(&payer)
+		WHERE u.workspace_id = $1 AND u.user_id = $2 AND u.kind = 'payer' AND u.subject_id = ANY(@members) ORDER BY u.last_used_at DESC LIMIT 1`, a.WorkspaceID, a.UserID).Scan(&payer)
 	if err == nil {
 		out.LastPayer = payer
 	}

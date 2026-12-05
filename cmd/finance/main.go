@@ -19,6 +19,7 @@ import (
 	"github.com/huponx/gocommon/config"
 	"github.com/huponx/gocommon/grpcclient"
 	"github.com/huponx/gocommon/grpcserver"
+	"github.com/huponx/gocommon/identityclient"
 	"github.com/huponx/gocommon/jwtx"
 	"github.com/huponx/gocommon/logging"
 	gometrics "github.com/huponx/gocommon/metrics"
@@ -97,6 +98,15 @@ func main() {
 	}
 	defer wsConn.Close()
 	members := workspaceclient.New(wsConn, workspaceclient.WithTTL(cfg.MembershipTTL))
+	// who belongs to a workspace and what it is called, whoever asks: as the service itself (role workspace_directory_reader)
+	wsDirConn, err := grpcclient.Dial(ctx, cfg.WorkspaceAddr, append(clientTLS(cfg, cfg.WorkspaceInsecure),
+		grpcclient.WithLogger(log), grpcclient.WithMetrics(rpc), grpcclient.WithInsecure(cfg.WorkspaceInsecure),
+		grpcclient.WithServiceToken(exch, cfg.WorkspaceAudience))...)
+	if err != nil {
+		log.Fatal("workspace directory client", zap.Error(err))
+	}
+	defer wsDirConn.Close()
+	st.SetDirectory(workspaceclient.NewDirectoryClient(wsDirConn, cfg.DirectoryTTL))
 	if cfg.CalendarAddr != "" {
 		calConn, err := grpcclient.Dial(ctx, cfg.CalendarAddr, append(clientTLS(cfg, cfg.CalendarInsecure),
 			grpcclient.WithLogger(log), grpcclient.WithMetrics(rpc), grpcclient.WithInsecure(cfg.CalendarInsecure),
@@ -157,9 +167,11 @@ func main() {
 	} else {
 		log.Warn("FINANCE_COURIER_TARGET is not set: finance sends no notifications")
 	}
-	financev1.RegisterFinanceServiceServer(srv.GRPC, service.New(st, members, svcOpts...))
+	financeSvc := service.New(st, members, svcOpts...)
+	financev1.RegisterFinanceServiceServer(srv.GRPC, financeSvc)
 
 	var registrar permsync.Registrar
+	var purger identityclient.Purger
 	if cfg.IdentityAddr != "" {
 		// the permissions of this service: identity, called as the service itself
 		regConn, err := grpcclient.Dial(ctx, cfg.IdentityAddr, append(clientTLS(cfg, cfg.IdentityInsecure),
@@ -170,6 +182,11 @@ func main() {
 		}
 		defer regConn.Close()
 		registrar = identityv1.NewIdentityServiceClient(regConn)
+		// names of users (role user_directory) and the clean-up of deleted accounts (role identity_user_purger)
+		st.SetUsers(identityclient.New(regConn, cfg.UserTTL))
+		purger = identityclient.NewPurgeClient(regConn)
+	} else {
+		log.Warn("FINANCE_IDENTITY_ADDR is not set: finance cannot name users in notifications and does not clean up deleted accounts")
 	}
 
 	lis, err := net.Listen("tcp", cfg.Addr())
@@ -209,6 +226,48 @@ func main() {
 			}
 		}
 	}()
+
+	// The accounts that identity deleted: what finance holds for them is removed or detached (store/purge.go).
+	if purger != nil {
+		go func() {
+			t := time.NewTicker(cfg.UserPurgeEvery)
+			defer t.Stop()
+			for {
+				if n, err := st.PurgeDeletedUsers(ctx, purger, cfg.UserPurgeBatch); err != nil && ctx.Err() == nil {
+					log.Warn("purge deleted users", zap.Error(err), zap.Int("purged", n))
+				} else if n > 0 {
+					log.Info("purged deleted users", zap.Int("users", n))
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+				}
+			}
+		}()
+	}
+
+	// The data of workspaces that no longer exist (a delete that stopped half way, a page that was still open): the
+	// workspace service says which of the workspaces finance holds rows for are gone. The first run is after one interval.
+	if cfg.OrphanSweepEvery > 0 {
+		go func() {
+			t := time.NewTicker(cfg.OrphanSweepEvery)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					checked, removed, err := financeSvc.SweepOrphans(ctx, 0)
+					if err != nil && ctx.Err() == nil {
+						log.Warn("orphan sweep", zap.Error(err), zap.Int("checked", checked), zap.Strings("removed", removed))
+					} else if err == nil {
+						log.Info("orphan sweep", zap.Int("checked", checked), zap.Int("removed", len(removed)), zap.Strings("workspaces", removed))
+					}
+				}
+			}
+		}()
+	}
 
 	// Debts that fall due, planned transactions that are due and savings goals to remind of: announced once per state, at the start and then every ReminderEvery (the log of sent alerts keeps
 	// replicas and restarts from sending twice).

@@ -85,7 +85,32 @@ reports "Family") use the **overview scope**: shared accounts plus the private o
 owner. A member who left takes the access to their private accounts with them (they are hidden and archived in effect).
 Quick-add suggestions are kept per user (`finance_user_usage`).
 
-The service reads `workspace_members` to know who belongs to a workspace.
+### Tables, and what other services own
+
+Finance owns the `finance_*` tables and reads **no table of another service** (`workspace_*`, `identity_*`, `billing_*`...); V93 dropped
+every foreign key to them. What it needs from them it asks by RPC:
+
+- **Who belongs to a workspace, its name** - the workspace service, as the service itself (role `workspace_directory_reader`):
+  `workspaceclient.DirectoryClient` (`Members`, `IsMember`, `Info`; member lists cached for `FINANCE_DIRECTORY_TTL`, 5s). The access rules in SQL take the
+  member list as a `uuid[]` parameter: a query writes `@members` and `store/members.go` expands it from the workspace in the first argument of the
+  query (at most 500 members). The caller's own role comes from `workspaceclient.Require` as before (on behalf of the user).
+- **Names of users** (notifications) - identity `GetUsers`, as the service itself (role `user_directory`): `identityclient`, cached `FINANCE_USER_TTL`.
+- **Deleted accounts** - identity `ListDeletedUsers` / `MarkUserPurged` (role `identity_user_purger`), service name `finance`. Every
+  `FINANCE_USER_PURGE_EVERY` the service cleans what it holds for each deleted user (`store/purge.go`: owners and grants detached or removed, usage and
+  idempotency rows deleted; `created_by`, `paid_by` and `posted_by` stay as history) and marks it. A private or restricted account or goal of the
+  user is archived (the schema requires an owner unless archived).
+- **Orphaned workspaces** - no foreign key removes the data of a deleted workspace, and a delete can stop half way or a page that was still open can write
+  after it. Every `FINANCE_ORPHAN_SWEEP_EVERY` (default `6h`, first run after one interval; `0` turns it off, otherwise at least `10m`) the service lists the
+  workspace ids that any `finance_*` table holds rows for (read from the schema: one query per run, so a table without an index on `workspace_id` is
+  scanned once per run), asks the workspace service (`BatchGet`, then an uncached `Info` for each id that is missing) and removes the data of the
+  workspaces it no longer knows, with the same code as a workspace delete (`ResetWorkspaceData` with `remove`). Safeguards (`gocommon`
+  `workspaceclient.Sweeper`): nothing is removed when the workspace service fails or when it knows none of a page of ten or more ids (the wrong
+  database), and one run removes at most 20 workspaces. A line `orphan sweep` with the counts is logged per run. It needs the workspace directory
+  (`FINANCE_WORKSPACE_ADDR`, role `workspace_directory_reader`).
+- **Deleted or reset workspace** - `ResetWorkspaceData` (workspace service, role `finance_workspace_resetter`) with `remove = true` deletes every
+  row of the workspace in every table that has a `workspace_id`, settings included, under `SET LOCAL finance.reset_workspace` (the guards of V94 no
+  longer look the workspace up); without it the personal workspace starts again with default settings. Idempotent. The workspace service calls
+  it before it deletes the workspace row: nothing cascades any more.
 
 ## Savings goals
 
@@ -289,10 +314,10 @@ Commands use the [GitHub CLI](https://cli.github.com) (`gh auth login` first, wi
 
 7. **Branch rulesets** for `main` (PR required, squash only, required checks of the `pr` flow, no force push or deletion) and for `release*` (same checks, merge or squash). Merge the workflows to `main` first, while `main` is unprotected: status checks only show up in the ruleset picker after they have run once. The check names are `pr / contract`, `pr / lint-test` and `pr / build / build (finance)`; confirm them with `gh pr checks <pr>` after the first PR run. The JSON of both rulesets and the commands to apply them are in [dictionary](../dictionary/README.md#setup-one-time) (step 7), with `finance` instead of `dictionary`.
 
-8. **Database**: run the migrations of `db-migration` up to `V63` (`V54` finance core, `V56`-`V62` category names, indexes, account move, notification settings, planned transactions, `V63` savings goals) *before* the first deployment, and `V53` (workspace) which finance reads (`workspace_members`, `workspace_workspaces`). The database user is the one of identity (`postgres-data-rw-credentials`); no new Secret is needed. Every later release that adds a `V*.sql` needs it applied first (the savings goals need `V63`).
+8. **Database**: run the migrations of `db-migration` up to `V63` (`V54` finance core, `V56`-`V62` category names, indexes, account move, notification settings, planned transactions, `V63` savings goals) *before* the first deployment, and `V93` / `V94` (no foreign key to identity or workspace, the guards without a workspace lookup). Finance reads no table of the workspace service. The database user is the one of identity (`postgres-data-rw-credentials`); no new Secret is needed. Every later release that adds a `V*.sql` needs it applied first (the savings goals need `V63`).
 
 9. **Identity: the client, the policies and the permissions.**
-   - The OAuth client `finance` (confidential, resource `finance`, role `service_registrar`, grants `client_credentials` and `urn:ietf:params:oauth:grant-type:token-exchange`) and the exchange policies `gatekeeper -> finance` (max depth 1), `finance -> workspace` (max depth 2: the token of gatekeeper already has one actor) and `finance -> identity` (max depth 1) are in the `SETUP_CONFIG` of `mm-deploy` `applications/<env>/identity.yaml`. The setup Job only adds policies: switch `setup.enabled` on for one sync, then off again.
+   - The OAuth client `finance` (confidential, resource `finance`, roles `service_registrar`, `workspace_directory_reader`, `user_directory` and `identity_user_purger`, grants `client_credentials` and `urn:ietf:params:oauth:grant-type:token-exchange`) and the exchange policies `gatekeeper -> finance` (max depth 1), `finance -> workspace` (max depth 2: the token of gatekeeper already has one actor) and `finance -> identity` (max depth 1) are in the `SETUP_CONFIG` of `mm-deploy` `applications/<env>/identity.yaml`. The setup Job only adds policies: switch `setup.enabled` on for one sync, then off again.
    - Its secret is the Secret `finance-client` (key `secret`), created with the others by `make identity-secrets` in `mm-ansible` (`k8s_secrets`), and mounted as `FINANCE_CLIENT_SECRET`. The Redis Secret `redis-local-credentials` and `postgres-data-rw-credentials` already exist.
    - At start finance registers its permissions (`finance:ledger:read`, `finance:ledger:write`, `finance:settings:write`) with identity; give them to the roles of the users (Roles in the admin app). Until identity has them the pod is not ready.
 

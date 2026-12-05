@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/huponx/gocommon/apperror"
+	"github.com/huponx/gocommon/workspaceclient"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -90,12 +92,29 @@ func loadGoal(ctx context.Context, tx pgx.Tx, a Actor, id string, lock bool) (go
 // GoalAudience lists the members of the workspace who may be told about a goal: those who can see it, or only those
 // who can contribute to it (write). Never beyond the visibility of the goal.
 func (s *Store) GoalAudience(ctx context.Context, workspaceID, goalID string, write bool) ([]string, error) {
-	view := goalCanViewFor("g", "m.user_id", "m.role IN ('owner', 'admin')")
-	if write {
-		view = goalCanWriteFor("g", "m.user_id", "m.role IN ('owner', 'admin')")
+	if s.dir == nil {
+		return nil, apperror.Internal("the workspace directory is not configured")
 	}
-	rows, err := s.pool.Query(ctx, `SELECT m.user_id::text FROM workspace_members m JOIN finance_savings_goals g ON g.id = $2::uuid AND g.workspace_id = m.workspace_id
-		WHERE m.workspace_id = $1 AND `+view+` ORDER BY m.user_id`, workspaceID, goalID)
+	list, err := s.dir.Members(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if len(list) > maxMembers {
+		return nil, apperror.FailedPrecondition("the workspace has too many members")
+	}
+	ids := make([]string, 0, len(list))
+	managers := make([]bool, 0, len(list))
+	for _, m := range list {
+		ids = append(ids, m.UserID)
+		managers = append(managers, m.Role == workspaceclient.Owner || m.Role == workspaceclient.Admin)
+	}
+	view := goalCanViewFor("g", "m.user_id", "m.manager")
+	if write {
+		view = goalCanWriteFor("g", "m.user_id", "m.manager")
+	}
+	rows, err := s.pool.Query(ctx, `SELECT m.user_id::text FROM unnest($3::uuid[], $4::bool[]) AS m (user_id, manager)
+		JOIN finance_savings_goals g ON g.id = $2::uuid AND g.workspace_id = $1
+		WHERE `+view+` ORDER BY m.user_id`, workspaceID, goalID, ids, managers)
 	if err != nil {
 		return nil, wrapDB(err)
 	}
