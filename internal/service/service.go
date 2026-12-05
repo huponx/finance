@@ -8,8 +8,10 @@ import (
 	"context"
 	"sync"
 
+	"github.com/google/uuid"
 	"github.com/huponx/finance/internal/notify"
 	"github.com/huponx/finance/internal/store"
+	"github.com/huponx/gocommon/apperror"
 	"github.com/huponx/gocommon/authn"
 	"github.com/huponx/gocommon/grpcserver"
 	"github.com/huponx/gocommon/logging"
@@ -354,6 +356,23 @@ func (s *Service) DeleteTransaction(ctx context.Context, req *financev1.DeleteTr
 // have a source: they run as a service role, outside any workspace, and see only those transactions.
 func (s *Service) ListTransactionEvents(ctx context.Context, req *financev1.ListTransactionEventsRequest) (*financev1.ListTransactionEventsResponse, error) {
 	return s.st.ListTransactionEvents(ctx, req)
+}
+
+// ResetWorkspaceData is called by the workspace service as a service role, outside any workspace (no membership to
+// check: the workspace service has checked that the caller owns a personal workspace). The settings come back with
+// their defaults, so the cache of ready workspaces stays true. Idempotent.
+func (s *Service) ResetWorkspaceData(ctx context.Context, req *financev1.ResetWorkspaceDataRequest) (*financev1.ResetWorkspaceDataResponse, error) {
+	id := req.GetWorkspaceId()
+	if _, err := uuid.Parse(id); err != nil {
+		return nil, apperror.InvalidArgument("workspace_id must be a uuid")
+	}
+	if err := s.st.ResetWorkspace(ctx, id); err != nil {
+		return nil, err
+	}
+	for _, e := range []string{EntityAccounts, EntityLedger, EntityCategories, EntityBudgets, EntityDebts, EntitySavings, EntityInstallments, EntitySettings} {
+		s.publish(ctx, id, e)
+	}
+	return &financev1.ResetWorkspaceDataResponse{}, nil
 }
 
 func (s *Service) ListTransactionsBySource(ctx context.Context, req *financev1.ListTransactionsBySourceRequest) (*financev1.ListTransactionsBySourceResponse, error) {
