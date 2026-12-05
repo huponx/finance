@@ -150,7 +150,8 @@ func grantsOf(ctx context.Context, q querier, workspaceID string, goalIDs []stri
 		return out, nil
 	}
 	rows, err := q.Query(ctx, `SELECT ga.goal_id::text, ga.user_id::text, ga.level FROM finance_savings_goal_access ga
-		JOIN workspace_members m ON m.workspace_id = $1 AND m.user_id = ga.user_id WHERE ga.goal_id = ANY($2::uuid[]) ORDER BY 1, 2`, workspaceID, goalIDs)
+		WHERE ga.goal_id = ANY($2::uuid[]) AND ga.user_id = ANY(@members)
+		AND EXISTS (SELECT 1 FROM finance_savings_goals g WHERE g.id = ga.goal_id AND g.workspace_id = $1) ORDER BY 1, 2`, workspaceID, goalIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -372,12 +373,12 @@ func parseOptionalDate(v string) (*time.Time, error) {
 }
 
 // checkGrants validates the grants of a goal: members of the workspace, never the owner.
-func checkGrants(ctx context.Context, tx pgx.Tx, a Actor, ownerID string, grants []*financev1.AccessGrant) error {
+func (s *Store) checkGrants(ctx context.Context, tx pgx.Tx, a Actor, ownerID string, grants []*financev1.AccessGrant) error {
 	for _, g := range grants {
 		if g.GetUserId() == ownerID {
 			return invalid("the owner of the goal has access already")
 		}
-		if ok, err := isMember(ctx, tx, a.WorkspaceID, g.GetUserId()); err != nil {
+		if ok, err := s.isMember(ctx, a.WorkspaceID, g.GetUserId()); err != nil {
 			return err
 		} else if !ok {
 			return invalid("a member you share the goal with is not in the workspace")
@@ -439,7 +440,7 @@ func (s *Store) CreateSavingsGoal(ctx context.Context, a Actor, req *financev1.C
 		if !ledger.Known(cur) {
 			return nil, invalid("unknown currency")
 		}
-		if err := checkGrants(ctx, tx, a, a.UserID, req.GetGrants()); err != nil {
+		if err := s.checkGrants(ctx, tx, a, a.UserID, req.GetGrants()); err != nil {
 			return nil, err
 		}
 		var id string
@@ -542,7 +543,7 @@ func (s *Store) SetSavingsGoalAccess(ctx context.Context, a Actor, req *financev
 		if vis == "shared" && g.Visibility != "shared" && !a.Manager() {
 			return apperrorDenied("only an owner or an admin shares a goal with everybody")
 		}
-		if err := checkGrants(ctx, tx, a, g.OwnerID, req.GetGrants()); err != nil {
+		if err := s.checkGrants(ctx, tx, a, g.OwnerID, req.GetGrants()); err != nil {
 			return err
 		}
 		// only a restricted goal has grants: private is the owner alone, shared is everybody

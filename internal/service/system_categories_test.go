@@ -242,7 +242,7 @@ func TestAdminKeepsTheSystemCategories(t *testing.T) {
 	skey := "zz_" + strings.ToLower(strings.ReplaceAll(e.pfx, "fin", ""))[:8]
 	t.Cleanup(func() {
 		// the workspace of the test (and with it what used the category) goes first: this cleanup runs before the one of newEnv
-		_, _ = e.pool.Exec(context.Background(), `DELETE FROM workspace_workspaces WHERE created_by IN (SELECT id FROM identity_users WHERE email LIKE $1)`, e.pfx+"%")
+		_ = e.st.ResetWorkspace(context.Background(), ws, true)
 		_, _ = e.pool.Exec(context.Background(), `DELETE FROM finance_categories WHERE workspace_id IS NULL AND system_key = $1`, skey)
 	})
 	// create: needs a kind, the key is valid and new

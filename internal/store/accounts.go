@@ -139,7 +139,7 @@ func (s *Store) CreateAccount(ctx context.Context, a Actor, req *financev1.Creat
 			if g.GetUserId() == a.UserID {
 				return nil, invalid("you own the account already")
 			}
-			if ok, err := isMember(ctx, tx, a.WorkspaceID, g.GetUserId()); err != nil {
+			if ok, err := s.isMember(ctx, a.WorkspaceID, g.GetUserId()); err != nil {
 				return nil, err
 			} else if !ok {
 				return nil, invalid("a member you share the account with is not in the workspace")
@@ -416,7 +416,7 @@ func (s *Store) SetAccountAccess(ctx context.Context, a Actor, req *financev1.Se
 			if g.GetUserId() == r.OwnerID {
 				return invalid("the owner of the account has access already")
 			}
-			if ok, err := isMember(ctx, tx, a.WorkspaceID, g.GetUserId()); err != nil {
+			if ok, err := s.isMember(ctx, a.WorkspaceID, g.GetUserId()); err != nil {
 				return err
 			} else if !ok {
 				return invalid("a member you share the account with is not in the workspace")
@@ -457,7 +457,8 @@ func (s *Store) ListAccountAccess(ctx context.Context, a Actor, req *financev1.L
 		}
 		out = &financev1.ListAccountAccessResponse{Visibility: visibilityEnum(r.Visibility), IncludeInOverview: r.IncludeOverview}
 		rows, err := tx.Query(ctx, `SELECT g.user_id::text, g.level FROM finance_account_access g
-			JOIN workspace_members m ON m.workspace_id = $2 AND m.user_id = g.user_id WHERE g.account_id = $1::uuid ORDER BY g.user_id`, r.ID, a.WorkspaceID)
+			WHERE g.account_id = $2::uuid AND g.user_id = ANY(@members)
+			AND EXISTS (SELECT 1 FROM finance_accounts a WHERE a.id = g.account_id AND a.workspace_id = $1) ORDER BY g.user_id`, a.WorkspaceID, r.ID)
 		if err != nil {
 			return err
 		}

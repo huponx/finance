@@ -360,19 +360,41 @@ func (s *Service) ListTransactionEvents(ctx context.Context, req *financev1.List
 
 // ResetWorkspaceData is called by the workspace service as a service role, outside any workspace (no membership to
 // check: the workspace service has checked that the caller owns a personal workspace). The settings come back with
-// their defaults, so the cache of ready workspaces stays true. Idempotent.
+// their defaults, so the cache of ready workspaces stays true; with remove the workspace is being deleted and its
+// settings go too (the workspace service calls this before it deletes the workspace). Idempotent.
 func (s *Service) ResetWorkspaceData(ctx context.Context, req *financev1.ResetWorkspaceDataRequest) (*financev1.ResetWorkspaceDataResponse, error) {
 	id := req.GetWorkspaceId()
 	if _, err := uuid.Parse(id); err != nil {
 		return nil, apperror.InvalidArgument("workspace_id must be a uuid")
 	}
-	if err := s.st.ResetWorkspace(ctx, id); err != nil {
+	if req.GetRemove() {
+		if err := s.RemoveWorkspace(ctx, id); err != nil {
+			return nil, err
+		}
+	} else if err := s.st.ResetWorkspace(ctx, id, false); err != nil {
 		return nil, err
 	}
 	for _, e := range []string{EntityAccounts, EntityLedger, EntityCategories, EntityBudgets, EntityDebts, EntitySavings, EntityInstallments, EntitySettings} {
 		s.publish(ctx, id, e)
 	}
 	return &financev1.ResetWorkspaceDataResponse{}, nil
+}
+
+// RemoveWorkspace deletes everything finance holds for a workspace that is being deleted (or is already gone, in the
+// sweep of orphans) and forgets that its settings were ready, without telling the devices. Idempotent.
+func (s *Service) RemoveWorkspace(ctx context.Context, workspaceID string) error {
+	if err := s.st.ResetWorkspace(ctx, workspaceID, true); err != nil {
+		return err
+	}
+	// the settings are gone: a later call (there should be none, EnsureWorkspace refuses a workspace that is gone)
+	s.ready.Delete(workspaceID)
+	return nil
+}
+
+// SweepOrphans removes the data of the workspaces the workspace service no longer knows (store.SweepOrphans).
+func (s *Service) SweepOrphans(ctx context.Context, maxRemovals int) (checked int, removed []string, err error) {
+	res, err := s.st.SweepOrphans(ctx, s.RemoveWorkspace, maxRemovals)
+	return res.Checked, res.Removed, err
 }
 
 func (s *Service) ListTransactionsBySource(ctx context.Context, req *financev1.ListTransactionsBySourceRequest) (*financev1.ListTransactionsBySourceResponse, error) {

@@ -2,7 +2,8 @@
 // (finance_* tables, V54). Every business operation, its splits and all its ledger entries are written in ONE database
 // transaction; balances are never stored, they are sums of finance_ledger_entries.
 //
-// The store reads workspace_members (who belongs to a workspace) and nothing else of the workspace service.
+// The store reads no table of another service: who belongs to a workspace comes from the workspace service (the
+// Directory, see members.go) and names of users from identity (the Users directory).
 // It returns the protobuf messages of finance.v1 directly and apperror errors (gRPC codes with reasons).
 package store
 
@@ -17,6 +18,7 @@ import (
 	"github.com/huponx/finance/internal/ledger"
 	"github.com/huponx/gocommon/apperror"
 	"github.com/huponx/gocommon/calendarclient"
+	"github.com/huponx/gocommon/identityclient"
 	"github.com/huponx/gocommon/workspaceclient"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -77,8 +79,13 @@ func (a Actor) Family() bool { return a.Kind == workspaceclient.Family }
 
 // Store wraps the pool.
 type Store struct {
-	pool *pgxpool.Pool
+	// pool expands @members (members.go); raw is the plain pool.
+	pool *db
+	raw  *pgxpool.Pool
 	now  func() time.Time
+	// dir tells who belongs to a workspace, users resolves names (both RPC clients of other services).
+	dir   workspaceclient.Directory
+	users identityclient.Directory
 	// calendar gives the days off of a country (installments that move to a working day); nil: weekends only
 	calendar calendarclient.Source
 }
@@ -93,23 +100,33 @@ func New(ctx context.Context, url string) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("postgres: %w", err)
 	}
-	return &Store{pool: pool, now: time.Now}, nil
+	return NewFromPool(pool), nil
 }
 
 // NewFromPool wraps an existing pool (tests).
-func NewFromPool(pool *pgxpool.Pool) *Store { return &Store{pool: pool, now: time.Now} }
+func NewFromPool(pool *pgxpool.Pool) *Store {
+	s := &Store{raw: pool, now: time.Now}
+	s.pool = newDB(pool, func() workspaceclient.Directory { return s.dir })
+	return s
+}
+
+// SetDirectory sets the workspace service as seen by the store (who belongs to a workspace, its name).
+func (s *Store) SetDirectory(d workspaceclient.Directory) { s.dir = d }
+
+// SetUsers sets the identity service as seen by the store (names of users).
+func (s *Store) SetUsers(u identityclient.Directory) { s.users = u }
 
 // SetClock replaces the clock (tests).
 func (s *Store) SetClock(now func() time.Time) { s.now = now }
 
 // Ping is the readiness check.
-func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+func (s *Store) Ping(ctx context.Context) error { return s.raw.Ping(ctx) }
 
 // Close releases the pool.
-func (s *Store) Close() { s.pool.Close() }
+func (s *Store) Close() { s.raw.Close() }
 
 // Pool returns the pool (tests and the reconciliation check).
-func (s *Store) Pool() *pgxpool.Pool { return s.pool }
+func (s *Store) Pool() *pgxpool.Pool { return s.raw }
 
 // tx runs fn in a database transaction.
 func (s *Store) tx(ctx context.Context, fn func(tx pgx.Tx) error) error {
@@ -283,7 +300,16 @@ const (
 
 // EnsureWorkspace creates the settings of a workspace on its first use. Safe under concurrency: the insert is ON CONFLICT
 // DO NOTHING. The categories every workspace starts with are the shared system categories (V71): no copy is made.
+//
+// The workspace must still exist (an uncached ask of the workspace service): the cache of memberships can keep a user of a
+// deleted workspace "in" it for a few seconds, and a page that is still open would otherwise bring the settings of the
+// deleted workspace back after its data was removed (no foreign key stops that any more).
 func (s *Store) EnsureWorkspace(ctx context.Context, workspaceID string) error {
+	if s.dir != nil {
+		if _, err := s.dir.Info(ctx, workspaceID); err != nil {
+			return err
+		}
+	}
 	return s.tx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `INSERT INTO finance_settings (workspace_id) VALUES ($1) ON CONFLICT DO NOTHING`, workspaceID); err != nil {
 			return err
@@ -322,9 +348,11 @@ func (s *Store) SetCurrency(ctx context.Context, workspaceID, currency string) e
 }
 
 // isMember reports whether the user belongs to the workspace.
-func isMember(ctx context.Context, tx pgx.Tx, workspaceID, userID string) (bool, error) {
-	var ok bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = $1 AND user_id = $2)`, workspaceID, userID).Scan(&ok)
+func (s *Store) isMember(ctx context.Context, workspaceID, userID string) (bool, error) {
+	if s.dir == nil {
+		return false, apperror.Internal("the workspace directory is not configured")
+	}
+	ok, _, err := s.dir.IsMember(ctx, workspaceID, userID)
 	return ok, err
 }
 

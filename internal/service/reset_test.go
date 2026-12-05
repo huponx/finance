@@ -37,7 +37,7 @@ func (e *tenv) seed(ctx context.Context, ws string) {
 	e.ok(err)
 	// a rule that covered a past month: the guard of the budget rules refuses its delete outside a reset
 	if _, err := e.pool.Exec(context.Background(), `INSERT INTO finance_budget_rules (workspace_id, amount_minor, effective_from, effective_to, created_by)
-		SELECT $1, 10000000, '2026-08-01', '2026-10-01', created_by FROM workspace_workspaces WHERE id = $1`, ws); err != nil {
+		SELECT $1, 10000000, '2026-08-01', '2026-10-01', created_by FROM finance_accounts WHERE workspace_id = $1 LIMIT 1`, ws); err != nil {
 		e.t.Fatal(err)
 	}
 }

@@ -19,11 +19,11 @@ import (
 // scratch database at the schema of V70, fills it with data the way the old code wrote it (copies, an archived copy, a
 // copy that was renamed, one that got an icon, names per language, splits, a budget rule, a debt payment, quick-add habits),
 // runs the two migrations and checks that nothing a user did is lost and no amount moved. It needs the admin rights to
-// create a database: FINANCE_TEST_POSTGRES_URL, and the migrations folder next to the repositories.
+// create a database: FINANCE_TEST_POSTGRES_URL, and the legacy migrations (db-migration/migrations/legacy) next to the repositories.
 
 func migrationFiles(t *testing.T, upTo int) []string {
 	t.Helper()
-	dir := filepath.Join("..", "..", "..", "db-migration", "migrations", "sql")
+	dir := filepath.Join("..", "..", "..", "db-migration", "migrations", "legacy")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Skipf("no migrations folder: %v", err)
@@ -113,6 +113,9 @@ func TestSystemCategoryMigrationKeepsEveryUsersData(t *testing.T) {
 	}
 
 	// ---- the data, written the way the old code did ----
+	// This test replays the migrations up to V70 on an empty database, where the foreign keys to identity_users and
+	// workspace_workspaces still exist (V93 drops them): the rows of those two tables are part of that old schema, not
+	// something finance reads.
 	user := one(`INSERT INTO identity_users (email, name) VALUES ('mig@example.test', 'Mig') RETURNING id::text`)
 	keys := []struct{ key, kind, name string }{
 		{"food", "expense", "Food"}, {"transport", "expense", "Transport"}, {"home", "expense", "Home"}, {"bills", "expense", "Bills"},

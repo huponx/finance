@@ -70,6 +70,20 @@ type Finance struct {
 	ReminderEvery time.Duration `env:"FINANCE_REMINDER_EVERY" envDefault:"1h"`
 	ReminderTZ    string        `env:"FINANCE_REMINDER_TZ" envDefault:"Asia/Ho_Chi_Minh"`
 
+	// The workspace directory (name, members of any workspace) is called as the service itself (a client with the role
+	// workspace_directory_reader); a member list is cached for DirectoryTTL. Users (names) come from identity, called as
+	// the service itself (role user_directory) and cached for UserTTL: FINANCE_IDENTITY_ADDR is needed for both the
+	// names and the clean-up of deleted accounts (role identity_user_purger), which runs every UserPurgeEvery for at most
+	// UserPurgeBatch users.
+	DirectoryTTL   time.Duration `env:"FINANCE_DIRECTORY_TTL" envDefault:"5s"`
+	UserTTL        time.Duration `env:"FINANCE_USER_TTL" envDefault:"1m"`
+	UserPurgeEvery time.Duration `env:"FINANCE_USER_PURGE_EVERY" envDefault:"10m"`
+	UserPurgeBatch int           `env:"FINANCE_USER_PURGE_BATCH" envDefault:"100"`
+
+	// OrphanSweepEvery is how often the data of workspaces that no longer exist (no foreign key removes it) is swept
+	// away, after asking the workspace service (the directory above). 0 turns the job off; otherwise at least 10m.
+	OrphanSweepEvery time.Duration `env:"FINANCE_ORPHAN_SWEEP_EVERY" envDefault:"6h"`
+
 	// KeyPurgeEvery is how often the idempotency keys older than 7 days are deleted.
 	KeyPurgeEvery time.Duration `env:"FINANCE_KEY_PURGE_EVERY" envDefault:"1h"`
 }
@@ -102,6 +116,18 @@ func (c Finance) Validate() error {
 	}
 	if c.MembershipTTL < 0 || c.MembershipTTL > time.Minute {
 		return fmt.Errorf("FINANCE_MEMBERSHIP_TTL must be between 0 and 1m (a removed member keeps access for that long)")
+	}
+	if c.DirectoryTTL < 0 || c.DirectoryTTL > time.Minute {
+		return fmt.Errorf("FINANCE_DIRECTORY_TTL must be between 0 and 1m (a removed member stays in the list for that long)")
+	}
+	if c.UserTTL < 0 || c.UserTTL > time.Hour {
+		return fmt.Errorf("FINANCE_USER_TTL must be between 0 and 1h")
+	}
+	if c.UserPurgeEvery < time.Minute || c.UserPurgeBatch < 1 {
+		return fmt.Errorf("FINANCE_USER_PURGE_EVERY must be at least 1m and FINANCE_USER_PURGE_BATCH at least 1")
+	}
+	if c.OrphanSweepEvery != 0 && c.OrphanSweepEvery < 10*time.Minute {
+		return fmt.Errorf("FINANCE_ORPHAN_SWEEP_EVERY must be 0 (off) or at least 10m")
 	}
 	if c.KeyPurgeEvery < time.Minute {
 		return fmt.Errorf("FINANCE_KEY_PURGE_EVERY must be at least 1m")
